@@ -8,7 +8,15 @@ import android.provider.Settings
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -49,12 +57,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import moe.shizuku.manager.ThemeMode
 import moe.shizuku.manager.adb.AdbPairingService
 import moe.shizuku.manager.oem.OemDebugNavigator
 import moe.shizuku.manager.oem.OemFamily
@@ -69,6 +80,7 @@ import moe.shizuku.manager.ui.theme.CalSwitch
 import moe.shizuku.manager.ui.theme.CalTableFrame
 import moe.shizuku.manager.ui.theme.CalTableRow
 import moe.shizuku.manager.ui.theme.CalTokens
+import moe.shizuku.manager.ui.theme.calOutlinedTextFieldColors
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -76,6 +88,7 @@ fun ShizukuHomeTab(
     state: HubUiState,
     vm: MainViewModel,
     isWide: Boolean,
+    bottomPadding: Dp = 0.dp,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -99,15 +112,30 @@ fun ShizukuHomeTab(
         showAuthSubpage = false
     }
 
-    if (showAuthSubpage) {
-        AuthorizedAppsSubpage(
-            state = state,
-            vm = vm,
-            onBack = { showAuthSubpage = false },
-            modifier = modifier
-        )
-        return
-    }
+    AnimatedContent(
+        targetState = showAuthSubpage,
+        transitionSpec = {
+            if (targetState) {
+                (fadeIn(tween(220)) + slideInHorizontally { it / 10 }) togetherWith
+                    (fadeOut(tween(150)) + slideOutHorizontally { -it / 16 })
+            } else {
+                (fadeIn(tween(200)) + slideInHorizontally { -it / 16 }) togetherWith
+                    (fadeOut(tween(150)) + slideOutHorizontally { it / 10 })
+            }
+        },
+        modifier = modifier,
+        label = "homeAuthSubpage"
+    ) { inAuth ->
+        if (inAuth) {
+            AuthorizedAppsSubpage(
+                state = state,
+                vm = vm,
+                bottomPadding = bottomPadding,
+                onBack = { showAuthSubpage = false },
+                modifier = Modifier.fillMaxSize()
+            )
+            return@AnimatedContent
+        }
 
     fun startPairingServiceAndOpenWireless() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -170,13 +198,12 @@ fun ShizukuHomeTab(
     }
 
     LazyColumn(
-        modifier = modifier
+        modifier = Modifier
             .fillMaxSize()
-            .background(CalTokens.Canvas)
             .padding(horizontal = CalTokens.Gutter),
+        contentPadding = PaddingValues(top = 8.dp, bottom = bottomPadding + 24.dp),
         verticalArrangement = Arrangement.spacedBy(CalTokens.SectionGap)
     ) {
-        item { Spacer(Modifier.height(4.dp)) }
 
         // 1. Hero 状态头：墨黑实心高对比主胶囊强调当前激活方式
         item {
@@ -196,7 +223,8 @@ fun ShizukuHomeTab(
                     ) {
                         CalLiveDot(
                             color = if (state.shizukuRunning) CalTokens.Live else CalTokens.Ink4,
-                            size = 8.dp
+                            size = 8.dp,
+                            pulse = state.shizukuRunning
                         )
                         Text(
                             text = if (state.shizukuRunning) "服务已就绪" else "服务未启动",
@@ -755,7 +783,35 @@ fun ShizukuHomeTab(
             }
         }
 
-        // 7. 底部浅灰一行技术详情
+        // 7. 外观模式切换（跟随系统 / 浅色 / 深色）
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                CalSectionHeader(title = "外观模式")
+                CalTableFrame {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(CalTokens.CardPadding),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "液态玻璃界面与光影会随浅色 / 深色模式实时切换",
+                            fontSize = 12.5.sp,
+                            color = CalTokens.Ink3
+                        )
+                        val modeOptions = listOf(ThemeMode.SYSTEM, ThemeMode.LIGHT, ThemeMode.DARK)
+                        CalSegmentedControl(
+                            options = modeOptions.map { it.label },
+                            selectedIndex = modeOptions.indexOf(state.themeMode).coerceAtLeast(0),
+                            onSelect = { idx -> vm.setThemeMode(modeOptions[idx]) },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                }
+            }
+        }
+
+        // 8. 底部浅灰一行技术详情
         item {
             val techLine = buildString {
                 append("运行详情：")
@@ -777,8 +833,7 @@ fun ShizukuHomeTab(
                 modifier = Modifier.padding(horizontal = 4.dp)
             )
         }
-
-        item { Spacer(Modifier.height(24.dp)) }
+    }
     }
 
     // 应用内无线配对弹窗（配对成功后自动启动 Shizuku + tcpip:5555）
@@ -791,8 +846,8 @@ fun ShizukuHomeTab(
             }
         }
         AlertDialog(
-            containerColor = CalTokens.Canvas,
-            shape = RoundedCornerShape(CalTokens.RadiusCard),
+            containerColor = CalTokens.GlassSurfaceStrong,
+            shape = RoundedCornerShape(CalTokens.RadiusSheet),
             onDismissRequest = { showDirectPairDialog = false },
             title = { Text("输入无线配对码", fontWeight = FontWeight.Bold, color = CalTokens.Ink) },
             text = {
@@ -809,6 +864,7 @@ fun ShizukuHomeTab(
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         singleLine = true,
                         shape = RoundedCornerShape(CalTokens.RadiusCell),
+                        colors = calOutlinedTextFieldColors(),
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
@@ -818,6 +874,7 @@ fun ShizukuHomeTab(
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         singleLine = true,
                         shape = RoundedCornerShape(CalTokens.RadiusCell),
+                        colors = calOutlinedTextFieldColors(),
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
@@ -846,8 +903,8 @@ fun ShizukuHomeTab(
     // 执行日志控制台弹窗（Root / 断网保活共用）
     if (state.starterDialogVisible) {
         AlertDialog(
-            containerColor = CalTokens.Canvas,
-            shape = RoundedCornerShape(CalTokens.RadiusCard),
+            containerColor = CalTokens.GlassSurfaceStrong,
+            shape = RoundedCornerShape(CalTokens.RadiusSheet),
             onDismissRequest = { if (!state.starterRunning) vm.dismissStarterConsole() },
             title = {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -865,8 +922,11 @@ fun ShizukuHomeTab(
             text = {
                 Surface(
                     shape = RoundedCornerShape(CalTokens.RadiusControl),
-                    color = CalTokens.Brand,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 160.dp, max = 340.dp)
+                    color = CalTokens.TerminalBg,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 160.dp, max = 340.dp)
+                        .border(1.dp, CalTokens.Hairline, RoundedCornerShape(CalTokens.RadiusControl))
                 ) {
                     LazyColumn(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                         items(state.starterLogs.size) { idx ->
@@ -905,6 +965,7 @@ fun ShizukuHomeTab(
 private fun AuthorizedAppsSubpage(
     state: HubUiState,
     vm: MainViewModel,
+    bottomPadding: Dp = 0.dp,
     onBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -929,11 +990,10 @@ private fun AuthorizedAppsSubpage(
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
-            .background(CalTokens.Canvas)
             .padding(horizontal = CalTokens.Gutter),
+        contentPadding = PaddingValues(top = 8.dp, bottom = bottomPadding + 24.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        item { Spacer(Modifier.height(4.dp)) }
 
         // 顶部返回栏
         item {
@@ -986,12 +1046,7 @@ private fun AuthorizedAppsSubpage(
                 placeholder = { Text("搜索应用名或包名…", fontSize = 14.sp, color = CalTokens.Ink4) },
                 singleLine = true,
                 shape = RoundedCornerShape(CalTokens.RadiusCell),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = CalTokens.Brand,
-                    unfocusedBorderColor = CalTokens.BorderStrong,
-                    focusedContainerColor = CalTokens.Canvas,
-                    unfocusedContainerColor = CalTokens.Canvas
-                ),
+                colors = calOutlinedTextFieldColors(),
                 modifier = Modifier.fillMaxWidth()
             )
         }
@@ -1060,6 +1115,5 @@ private fun AuthorizedAppsSubpage(
             }
         }
 
-        item { Spacer(Modifier.height(24.dp)) }
     }
 }

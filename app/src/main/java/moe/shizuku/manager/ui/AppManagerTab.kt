@@ -9,6 +9,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -28,7 +29,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
@@ -45,6 +45,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.shizukuhub.privileged.AppDetail
@@ -60,6 +61,8 @@ import moe.shizuku.manager.ui.theme.CalSwitch
 import moe.shizuku.manager.ui.theme.CalTableFrame
 import moe.shizuku.manager.ui.theme.CalTableRow
 import moe.shizuku.manager.ui.theme.CalTokens
+import moe.shizuku.manager.ui.theme.calOutlinedTextFieldColors
+import moe.shizuku.manager.ui.theme.liquidGlass
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -67,6 +70,7 @@ fun AppManagerTab(
     state: HubUiState,
     vm: MainViewModel,
     isWide: Boolean,
+    bottomPadding: Dp = 0.dp,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -109,8 +113,8 @@ fun AppManagerTab(
         Column(
             modifier = mod
                 .fillMaxHeight()
-                .background(CalTokens.Canvas)
-                .padding(horizontal = if (isWide) 16.dp else CalTokens.Gutter, vertical = 12.dp)
+                .padding(horizontal = if (isWide) 16.dp else CalTokens.Gutter)
+                .padding(top = 12.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
@@ -118,13 +122,8 @@ fun AppManagerTab(
                     onValueChange = { query = it },
                     placeholder = { Text("搜索包名或应用名…", color = CalTokens.Ink4, fontSize = 13.5.sp) },
                     singleLine = true,
-                    shape = RoundedCornerShape(CalTokens.RadiusCell),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = CalTokens.Brand,
-                        unfocusedBorderColor = CalTokens.BorderStrong,
-                        focusedContainerColor = CalTokens.Canvas,
-                        unfocusedContainerColor = CalTokens.Canvas
-                    ),
+                    shape = RoundedCornerShape(CalTokens.RadiusControl),
+                    colors = calOutlinedTextFieldColors(),
                     modifier = Modifier.weight(1f)
                 )
                 CalPillPrimaryButton(
@@ -186,10 +185,10 @@ fun AppManagerTab(
                 }
             } else {
                 LazyColumn(
+                    contentPadding = PaddingValues(bottom = bottomPadding + 20.dp),
                     modifier = Modifier
                         .fillMaxSize()
-                        .clip(RoundedCornerShape(CalTokens.RadiusCard))
-                        .border(1.dp, CalTokens.Hairline, RoundedCornerShape(CalTokens.RadiusCard))
+                        .liquidGlass(RoundedCornerShape(CalTokens.RadiusCard), strong = false, borderWidth = 1.dp)
                 ) {
                     itemsIndexed(filtered, key = { _, it -> it.packageName }) { idx, app ->
                         val checked = app.packageName in selectedPackages
@@ -199,7 +198,7 @@ fun AppManagerTab(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .background(if (isSelectedDetail) CalTokens.Cell else CalTokens.Canvas)
+                                    .background(if (isSelectedDetail) CalTokens.Cell else Color.Transparent)
                                     .clickable {
                                         if (multiSelectMode) {
                                             selectedPackages = if (checked) selectedPackages - app.packageName else selectedPackages + app.packageName
@@ -257,7 +256,7 @@ fun AppManagerTab(
     }
 
     if (isWide) {
-        Row(modifier = modifier.fillMaxSize().background(CalTokens.Canvas)) {
+        Row(modifier = modifier.fillMaxSize()) {
             listPane(Modifier.weight(0.45f))
             VerticalDivider(thickness = 1.dp, color = CalTokens.Hairline)
             Box(modifier = Modifier.weight(0.55f).fillMaxHeight().padding(20.dp)) {
@@ -284,7 +283,7 @@ fun AppManagerTab(
         val detail = state.selectedAppDetail
         if (detail != null || state.appDetailLoading) {
             ModalBottomSheet(
-                containerColor = CalTokens.Canvas,
+                containerColor = CalTokens.GlassSurfaceStrong,
                 shape = RoundedCornerShape(topStart = CalTokens.RadiusSheet, topEnd = CalTokens.RadiusSheet),
                 onDismissRequest = { vm.dismissAppDetail() }
             ) {
@@ -385,8 +384,7 @@ private fun AppDetailContent(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxSize()
-                        .clip(RoundedCornerShape(CalTokens.RadiusCard))
-                        .border(1.dp, CalTokens.Hairline, RoundedCornerShape(CalTokens.RadiusCard))
+                        .liquidGlass(RoundedCornerShape(CalTokens.RadiusCard), strong = false, borderWidth = 1.dp)
                 ) {
                     itemsIndexed(detail.components, key = { _, it -> "${it.kind}:${it.name}" }) { idx, comp ->
                         val kindLabel = when (comp.kind) {
@@ -414,8 +412,7 @@ private fun AppDetailContent(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxSize()
-                        .clip(RoundedCornerShape(CalTokens.RadiusCard))
-                        .border(1.dp, CalTokens.Hairline, RoundedCornerShape(CalTokens.RadiusCard))
+                        .liquidGlass(RoundedCornerShape(CalTokens.RadiusCard), strong = false, borderWidth = 1.dp)
                 ) {
                     itemsIndexed(detail.appOps, key = { _, it -> it.opName }) { idx, op ->
                         Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp)) {

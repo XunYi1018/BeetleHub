@@ -28,6 +28,7 @@ import kotlinx.coroutines.launch
 import moe.shizuku.manager.HubPrefs
 import moe.shizuku.manager.QuickScript
 import moe.shizuku.manager.SavedDevice
+import moe.shizuku.manager.ThemeMode
 import moe.shizuku.manager.adb.AdbKey
 import moe.shizuku.manager.adb.AdbMdns
 import moe.shizuku.manager.adb.AdbPairingClient
@@ -69,6 +70,7 @@ data class HubUiState(
     val autoReviveEnabled: Boolean = true,
     val autoDisableWifiAdb: Boolean = true,
     val autoEnableTcpIp5555: Boolean = true,
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val discoveredPairingPort: Int? = null,
     val pairingStatus: String? = null,
     val starterLogs: List<String> = emptyList(),
@@ -100,6 +102,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             autoReviveEnabled = HubPrefs.autoReviveEnabled,
             autoDisableWifiAdb = HubPrefs.autoDisableWifiAdbAfterStart,
             autoEnableTcpIp5555 = HubPrefs.autoEnableTcpIp5555,
+            themeMode = HubPrefs.themeMode,
             savedDevices = HubPrefs.getSavedDevices(),
             scripts = HubPrefs.builtInScripts + HubPrefs.getCustomScripts()
         )
@@ -154,6 +157,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clearBanner() {
         _state.update { it.copy(statusBanner = null) }
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        HubPrefs.themeMode = mode
+        _state.update { it.copy(themeMode = mode) }
+    }
+
+    fun cycleThemeMode() {
+        val next = when (_state.value.themeMode) {
+            ThemeMode.SYSTEM -> ThemeMode.LIGHT
+            ThemeMode.LIGHT -> ThemeMode.DARK
+            ThemeMode.DARK -> ThemeMode.SYSTEM
+        }
+        setThemeMode(next)
     }
 
     fun refreshEnvironment() {

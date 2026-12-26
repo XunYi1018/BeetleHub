@@ -17,6 +17,7 @@
 -keep class moe.shizuku.manager.SavedDevice { *; }
 -keep class moe.shizuku.manager.QuickScript { *; }
 -keep class moe.shizuku.manager.LaunchMethod { *; }
+-keep class moe.shizuku.manager.ThemeMode { *; }
 -keep class dev.shizukuhub.privileged.** { *; }
 -keep class dev.shizukuhub.backend.** { *; }
 -keep class moe.shizuku.manager.ShizukuManagerProvider { *; }

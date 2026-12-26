@@ -28,6 +28,12 @@ enum class LaunchMethod {
     ADB
 }
 
+enum class ThemeMode(val label: String) {
+    SYSTEM("跟随系统"),
+    LIGHT("浅色"),
+    DARK("深色")
+}
+
 object HubPrefs {
     private const val PREF_NAME = "shizuku_adb_hub"
     private const val KEY_AUTO_REVIVE = "auto_revive"
@@ -35,6 +41,7 @@ object HubPrefs {
     private const val KEY_AUTO_ENABLE_TCPIP_5555 = "auto_enable_tcpip_5555"
     private const val KEY_PERSISTENT_TCPIP_ACTIVATED = "persistent_tcpip_activated"
     private const val KEY_LAST_LAUNCH = "last_launch_method"
+    private const val KEY_THEME_MODE = "theme_mode"
     private const val KEY_SAVED_DEVICES = "saved_devices"
     private const val KEY_CUSTOM_SCRIPTS = "custom_scripts"
 
@@ -73,6 +80,12 @@ object HubPrefs {
             LaunchMethod.valueOf(prefs.getString(KEY_LAST_LAUNCH, LaunchMethod.UNKNOWN.name)!!)
         }.getOrDefault(LaunchMethod.UNKNOWN)
         set(value) = prefs.edit().putString(KEY_LAST_LAUNCH, value.name).apply()
+
+    var themeMode: ThemeMode
+        get() = runCatching {
+            ThemeMode.valueOf(prefs.getString(KEY_THEME_MODE, ThemeMode.SYSTEM.name)!!)
+        }.getOrDefault(ThemeMode.SYSTEM)
+        set(value) = prefs.edit().putString(KEY_THEME_MODE, value.name).apply()
 
     fun getSavedDevices(): List<SavedDevice> {
         val raw = prefs.getString(KEY_SAVED_DEVICES, null) ?: return emptyList()

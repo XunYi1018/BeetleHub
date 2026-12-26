@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -26,6 +27,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import moe.shizuku.manager.ui.theme.CalBadge
@@ -37,12 +39,14 @@ import moe.shizuku.manager.ui.theme.CalSectionHeader
 import moe.shizuku.manager.ui.theme.CalTableFrame
 import moe.shizuku.manager.ui.theme.CalTableRow
 import moe.shizuku.manager.ui.theme.CalTokens
+import moe.shizuku.manager.ui.theme.calOutlinedTextFieldColors
 
 @Composable
 fun DevicesTab(
     state: HubUiState,
     vm: MainViewModel,
     isWide: Boolean,
+    bottomPadding: Dp = 0.dp,
     modifier: Modifier = Modifier
 ) {
     var showAddDialog by remember { mutableStateOf(false) }
@@ -56,11 +60,10 @@ fun DevicesTab(
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
-            .background(CalTokens.Canvas)
             .padding(horizontal = CalTokens.Gutter),
+        contentPadding = PaddingValues(top = 8.dp, bottom = bottomPadding + 24.dp),
         verticalArrangement = Arrangement.spacedBy(CalTokens.SectionGap)
     ) {
-        item { Spacer(Modifier.height(4.dp)) }
 
         item {
             Row(
@@ -168,15 +171,15 @@ fun DevicesTab(
         var host by remember { mutableStateOf("") }
         var port by remember { mutableStateOf("5555") }
         AlertDialog(
-            containerColor = CalTokens.Canvas,
-            shape = RoundedCornerShape(CalTokens.RadiusCard),
+            containerColor = CalTokens.GlassSurfaceStrong,
+            shape = RoundedCornerShape(CalTokens.RadiusSheet),
             onDismissRequest = { showAddDialog = false },
             title = { Text("输入 IP 连接设备", fontWeight = FontWeight.Bold, color = CalTokens.Ink) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("备注名称（可选）") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("IP 地址") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = port, onValueChange = { port = it }, label = { Text("端口（默认 5555）") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("备注名称（可选）") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), colors = calOutlinedTextFieldColors(), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("IP 地址") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), colors = calOutlinedTextFieldColors(), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = port, onValueChange = { port = it }, label = { Text("端口（默认 5555）") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), colors = calOutlinedTextFieldColors(), modifier = Modifier.fillMaxWidth())
                 }
             },
             confirmButton = {
@@ -205,17 +208,17 @@ fun DevicesTab(
         var code by remember { mutableStateOf("") }
         var connectPort by remember { mutableStateOf("") }
         AlertDialog(
-            containerColor = CalTokens.Canvas,
-            shape = RoundedCornerShape(CalTokens.RadiusCard),
+            containerColor = CalTokens.GlassSurfaceStrong,
+            shape = RoundedCornerShape(CalTokens.RadiusSheet),
             onDismissRequest = { showPairDialog = false },
             title = { Text("无线调试配对", fontWeight = FontWeight.Bold, color = CalTokens.Ink) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("设备名称") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("IP 地址") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = pairPort, onValueChange = { pairPort = it }, label = { Text("配对端口") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = code, onValueChange = { code = it }, label = { Text("6 位配对码") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = connectPort, onValueChange = { connectPort = it }, label = { Text("连接端口（可选）") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("设备名称") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), colors = calOutlinedTextFieldColors(), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("IP 地址") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), colors = calOutlinedTextFieldColors(), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = pairPort, onValueChange = { pairPort = it }, label = { Text("配对端口") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), colors = calOutlinedTextFieldColors(), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = code, onValueChange = { code = it }, label = { Text("6 位配对码") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), colors = calOutlinedTextFieldColors(), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = connectPort, onValueChange = { connectPort = it }, label = { Text("连接端口（可选）") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), colors = calOutlinedTextFieldColors(), modifier = Modifier.fillMaxWidth())
                 }
             },
             confirmButton = {

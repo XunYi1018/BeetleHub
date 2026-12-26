@@ -10,6 +10,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -28,7 +29,6 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
@@ -46,6 +46,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import moe.shizuku.manager.ui.theme.CalDangerOutlineButton
@@ -56,12 +57,14 @@ import moe.shizuku.manager.ui.theme.CalSegmentedControl
 import moe.shizuku.manager.ui.theme.CalTableFrame
 import moe.shizuku.manager.ui.theme.CalTableRow
 import moe.shizuku.manager.ui.theme.CalTokens
+import moe.shizuku.manager.ui.theme.calOutlinedTextFieldColors
 
 @Composable
 fun TerminalTab(
     state: HubUiState,
     vm: MainViewModel,
     isWide: Boolean,
+    bottomPadding: Dp = 0.dp,
     modifier: Modifier = Modifier
 ) {
     var mode by remember { mutableIntStateOf(0) }
@@ -88,8 +91,8 @@ fun TerminalTab(
         Column(
             modifier = mod
                 .fillMaxHeight()
-                .background(CalTokens.Canvas)
-                .padding(horizontal = if (isWide) CalTokens.Gutter else 16.dp, vertical = 14.dp)
+                .padding(horizontal = if (isWide) CalTokens.Gutter else 16.dp)
+                .padding(top = 12.dp, bottom = bottomPadding + 10.dp)
         ) {
             // 1. 顶部状态与操作栏
             Row(
@@ -128,13 +131,8 @@ fun TerminalTab(
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                     keyboardActions = KeyboardActions(onSend = { runInput() }),
-                    shape = RoundedCornerShape(CalTokens.RadiusCell),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = CalTokens.Brand,
-                        unfocusedBorderColor = CalTokens.BorderStrong,
-                        focusedContainerColor = CalTokens.Canvas,
-                        unfocusedContainerColor = CalTokens.Canvas
-                    ),
+                    shape = RoundedCornerShape(CalTokens.RadiusControl),
+                    colors = calOutlinedTextFieldColors(),
                     modifier = Modifier.weight(1f)
                 )
                 Spacer(Modifier.width(8.dp))
@@ -173,7 +171,8 @@ fun TerminalTab(
                     .fillMaxWidth()
                     .imePadding()
                     .clip(RoundedCornerShape(CalTokens.RadiusCard))
-                    .background(CalTokens.Brand)
+                    .background(CalTokens.TerminalBg)
+                    .border(1.dp, CalTokens.Hairline, RoundedCornerShape(CalTokens.RadiusCard))
                     .padding(horizontal = 14.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
@@ -194,8 +193,8 @@ fun TerminalTab(
         Column(
             modifier = mod
                 .fillMaxHeight()
-                .background(CalTokens.Canvas)
-                .padding(horizontal = if (isWide) 16.dp else CalTokens.Gutter, vertical = 14.dp)
+                .padding(horizontal = if (isWide) 16.dp else CalTokens.Gutter)
+                .padding(top = 12.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -211,7 +210,7 @@ fun TerminalTab(
                 CalSecondaryButton(text = "新建脚本", height = 32.dp, onClick = { showAddScript = true })
             }
 
-            LazyColumn {
+            LazyColumn(contentPadding = PaddingValues(bottom = bottomPadding + 20.dp)) {
                 item {
                     CalTableFrame {
                         state.scripts.forEachIndexed { idx, script ->
@@ -247,13 +246,13 @@ fun TerminalTab(
     }
 
     if (isWide) {
-        Row(modifier = modifier.fillMaxSize().background(CalTokens.Canvas)) {
+        Row(modifier = modifier.fillMaxSize()) {
             consolePane(Modifier.weight(0.60f))
             VerticalDivider(thickness = 1.dp, color = CalTokens.Hairline)
             scriptsPane(Modifier.weight(0.40f))
         }
     } else {
-        Column(modifier = modifier.fillMaxSize().background(CalTokens.Canvas)) {
+        Column(modifier = modifier.fillMaxSize()) {
             Box(modifier = Modifier.fillMaxWidth().padding(horizontal = CalTokens.Gutter, vertical = 10.dp)) {
                 CalSegmentedControl(
                     options = listOf("终端控制台", "快捷脚本 (${state.scripts.size})"),
@@ -271,15 +270,15 @@ fun TerminalTab(
         var desc by remember { mutableStateOf("") }
         var cmd by remember { mutableStateOf("") }
         AlertDialog(
-            containerColor = CalTokens.Canvas,
-            shape = RoundedCornerShape(CalTokens.RadiusCard),
+            containerColor = CalTokens.GlassSurfaceStrong,
+            shape = RoundedCornerShape(CalTokens.RadiusSheet),
             onDismissRequest = { showAddScript = false },
             title = { Text("新建自定义脚本", fontWeight = FontWeight.Bold, color = CalTokens.Ink) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = title, onValueChange = { title = it }, label = { Text("脚本名称") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = desc, onValueChange = { desc = it }, label = { Text("说明（可选）") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = cmd, onValueChange = { cmd = it }, label = { Text("Shell 命令") }, minLines = 2, shape = RoundedCornerShape(CalTokens.RadiusCell), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = title, onValueChange = { title = it }, label = { Text("脚本名称") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), colors = calOutlinedTextFieldColors(), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = desc, onValueChange = { desc = it }, label = { Text("说明（可选）") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), colors = calOutlinedTextFieldColors(), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = cmd, onValueChange = { cmd = it }, label = { Text("Shell 命令") }, minLines = 2, shape = RoundedCornerShape(CalTokens.RadiusCell), colors = calOutlinedTextFieldColors(), modifier = Modifier.fillMaxWidth())
                 }
             },
             confirmButton = {
@@ -309,6 +308,7 @@ private fun TerminalKeyCell(label: String, onClick: () -> Unit) {
             .height(30.dp)
             .clip(RoundedCornerShape(CalTokens.RadiusCell))
             .background(CalTokens.Cell)
+            .border(0.75.dp, CalTokens.Hairline, RoundedCornerShape(CalTokens.RadiusCell))
             .clickable { onClick() }
             .padding(horizontal = 10.dp)
     ) {
