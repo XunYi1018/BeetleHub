@@ -1,9 +1,10 @@
 package dev.shizukuhub.adb
 
 import android.util.Log
-import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.withContext
 import moe.shizuku.manager.adb.AdbException
 import moe.shizuku.manager.adb.AdbKey
 import moe.shizuku.manager.adb.AdbMessage
@@ -14,6 +15,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -51,44 +53,54 @@ class AdbConnection(
         get() = !closed.get() && transport.isOpen
 
     fun connect(timeoutMs: Long = 15_000) {
-        transport.open()
-        transport.writeMessage(
-            AdbMessage(AdbProtocol.A_CNXN, AdbProtocol.A_VERSION, AdbProtocol.A_MAXDATA, "host::")
-        )
-
-        var msg = transport.readMessage()
-        if (msg.command == AdbProtocol.A_STLS) {
-            if (!transport.supportsTlsUpgrade) {
-                throw AdbException("Peer requested A_STLS but transport ${transport.label} does not support TLS")
-            }
-            transport.writeMessage(AdbMessage(AdbProtocol.A_STLS, AdbProtocol.A_STLS_VERSION, 0, null as ByteArray?))
-            transport.upgradeToTls(key, hostForTls, portForTls)
-            msg = transport.readMessage()
-        } else if (msg.command == AdbProtocol.A_AUTH) {
-            if (msg.arg0 != AdbProtocol.ADB_AUTH_TOKEN) {
-                throw AdbException("Expected ADB_AUTH_TOKEN, got ${msg.arg0}")
-            }
+        val handshakeTimeoutMs = timeoutMs.coerceIn(1_000L, 60_000L).toInt()
+        try {
+            transport.open()
+            transport.setReadTimeout(handshakeTimeoutMs)
             transport.writeMessage(
-                AdbMessage(AdbProtocol.A_AUTH, AdbProtocol.ADB_AUTH_SIGNATURE, 0, key.sign(msg.data))
+                AdbMessage(AdbProtocol.A_CNXN, AdbProtocol.A_VERSION, AdbProtocol.A_MAXDATA, "host::")
             )
-            msg = transport.readMessage()
-            if (msg.command != AdbProtocol.A_CNXN) {
+
+            var msg = transport.readMessage()
+            if (msg.command == AdbProtocol.A_STLS) {
+                if (!transport.supportsTlsUpgrade) {
+                    throw AdbException("Peer requested A_STLS but transport ${transport.label} does not support TLS")
+                }
+                transport.writeMessage(AdbMessage(AdbProtocol.A_STLS, AdbProtocol.A_STLS_VERSION, 0, null as ByteArray?))
+                transport.upgradeToTls(key, hostForTls, portForTls)
+                msg = transport.readMessage()
+            } else if (msg.command == AdbProtocol.A_AUTH) {
+                if (msg.arg0 != AdbProtocol.ADB_AUTH_TOKEN) {
+                    throw AdbException("Expected ADB_AUTH_TOKEN, got ${msg.arg0}")
+                }
                 transport.writeMessage(
-                    AdbMessage(AdbProtocol.A_AUTH, AdbProtocol.ADB_AUTH_RSAPUBLICKEY, 0, key.adbPublicKey)
+                    AdbMessage(AdbProtocol.A_AUTH, AdbProtocol.ADB_AUTH_SIGNATURE, 0, key.sign(msg.data))
                 )
                 msg = transport.readMessage()
+                if (msg.command != AdbProtocol.A_CNXN) {
+                    transport.writeMessage(
+                        AdbMessage(AdbProtocol.A_AUTH, AdbProtocol.ADB_AUTH_RSAPUBLICKEY, 0, key.adbPublicKey)
+                    )
+                    msg = transport.readMessage()
+                }
             }
-        }
 
-        if (msg.command != AdbProtocol.A_CNXN) {
-            throw AdbException("ADB handshake failed: ${msg.toStringShort()}")
-        }
-        maxDataPayload = msg.arg1.coerceIn(4096, AdbProtocol.A_MAXDATA)
-        peerBanner = msg.data?.toString(Charsets.UTF_8)?.trimEnd('\u0000').orEmpty()
+            if (msg.command != AdbProtocol.A_CNXN) {
+                throw AdbException("ADB handshake failed: ${msg.toStringShort()}")
+            }
+            maxDataPayload = msg.arg1.coerceIn(4096, AdbProtocol.A_MAXDATA)
+            peerBanner = msg.data?.toString(Charsets.UTF_8)?.trimEnd('\u0000').orEmpty()
+            // 握手成功后恢复读超时为 0，避免交互式 Shell 空闲时被误断开
+            transport.setReadTimeout(0)
 
-        readerThread = Thread({ readLoop() }, "AdbReader-${transport.label}").apply {
-            isDaemon = true
-            start()
+            readerThread = Thread({ readLoop() }, "AdbReader-${transport.label}").apply {
+                isDaemon = true
+                start()
+            }
+        } catch (t: Throwable) {
+            closed.set(true)
+            runCatching { transport.close() }
+            throw t
         }
     }
 
@@ -99,7 +111,14 @@ class AdbConnection(
                 when (msg.command) {
                     AdbProtocol.A_OKAY -> {
                         val stream = streams[msg.arg1]
-                        stream?.onOkay(msg.arg0)
+                        if (stream != null) {
+                            stream.onOkay(msg.arg0)
+                        } else if (msg.arg0 != 0) {
+                            // 迟到 A_OKAY（如 openStream 超时已移除），立即回发 A_CLSE 避免远端流泄漏
+                            runCatching {
+                                sendMessage(AdbMessage(AdbProtocol.A_CLSE, msg.arg1, msg.arg0, null as ByteArray?))
+                            }
+                        }
                     }
                     AdbProtocol.A_WRTE -> {
                         val stream = streams[msg.arg1]
@@ -253,13 +272,19 @@ class AdbStream internal constructor(
     private val writeLock = Object()
     private val closed = AtomicBoolean(false)
 
-    private val incomingQueue = Channel<ByteArray>(Channel.UNLIMITED)
+    private val incomingQueue = LinkedBlockingQueue<ByteArray>()
+    private val eofSentinel = ByteArray(0)
     private var pendingBuffer: ByteArray = ByteArray(0)
     private var pendingOffset: Int = 0
 
     val isClosed: Boolean get() = closed.get()
 
-    val incomingFlow: Flow<ByteArray> = incomingQueue.receiveAsFlow()
+    val incomingFlow: Flow<ByteArray> = flow {
+        while (true) {
+            val chunk = readChunk() ?: break
+            emit(chunk)
+        }
+    }
 
     internal fun onOkay(peerId: Int) {
         if (remoteId == 0) {
@@ -274,14 +299,14 @@ class AdbStream internal constructor(
 
     internal fun onData(bytes: ByteArray) {
         if (bytes.isNotEmpty() && !closed.get()) {
-            incomingQueue.trySend(bytes)
+            incomingQueue.offer(bytes)
         }
     }
 
     internal fun onRemoteClosed() {
         closed.set(true)
         openLatch.countDown()
-        incomingQueue.close()
+        incomingQueue.offer(eofSentinel)
         synchronized(writeLock) {
             writeReadyLatch.set(true)
             writeLock.notifyAll()
@@ -304,7 +329,15 @@ class AdbStream internal constructor(
                 if (closed.get()) throw AdbException("ADB stream closed")
                 writeReadyLatch.set(false)
             }
-            connection.sendMessage(AdbMessage(AdbProtocol.A_WRTE, localId, remoteId, chunk))
+            try {
+                connection.sendMessage(AdbMessage(AdbProtocol.A_WRTE, localId, remoteId, chunk))
+            } catch (t: Throwable) {
+                synchronized(writeLock) {
+                    writeReadyLatch.set(true)
+                    writeLock.notifyAll()
+                }
+                throw t
+            }
             pos += chunkLen
         }
     }
@@ -313,20 +346,24 @@ class AdbStream internal constructor(
         write(text.toByteArray(Charsets.UTF_8))
     }
 
-    suspend fun readChunk(): ByteArray? = incomingQueue.receiveCatching().getOrNull()
+    suspend fun readChunk(): ByteArray? = withContext(Dispatchers.IO) {
+        val item = incomingQueue.take()
+        if (item === eofSentinel) {
+            incomingQueue.offer(eofSentinel)
+            null
+        } else {
+            item
+        }
+    }
 
     fun readChunkBlocking(timeoutMs: Long = 30_000): ByteArray? {
-        val result = incomingQueue.tryReceive()
-        if (result.isSuccess) return result.getOrNull()
-        if (result.isClosed) return null
-        val deadline = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadline) {
-            val next = incomingQueue.tryReceive()
-            if (next.isSuccess) return next.getOrNull()
-            if (next.isClosed) return null
-            Thread.sleep(5)
+        val item = incomingQueue.poll(timeoutMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS) ?: return null
+        return if (item === eofSentinel) {
+            incomingQueue.offer(eofSentinel)
+            null
+        } else {
+            item
         }
-        return null
     }
 
     fun readExact(length: Int, timeoutMs: Long = 15_000): ByteArray {
@@ -349,9 +386,10 @@ class AdbStream internal constructor(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
-        incomingQueue.close()
+        incomingQueue.offer(eofSentinel)
         connection.onStreamClosedLocally(localId, remoteId)
         synchronized(writeLock) {
+            writeReadyLatch.set(true)
             writeLock.notifyAll()
         }
     }

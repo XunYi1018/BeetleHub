@@ -1,10 +1,8 @@
 package moe.shizuku.manager.ui
 
-import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -17,11 +15,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -30,6 +28,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -37,12 +36,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -64,6 +63,16 @@ import moe.shizuku.manager.ui.theme.CalTokens
 import moe.shizuku.manager.ui.theme.calOutlinedTextFieldColors
 import moe.shizuku.manager.ui.theme.liquidGlass
 
+private val CORE_SYSTEM_PACKAGES = setOf(
+    "moe.shizuku.privileged.api",
+    "android",
+    "com.android.systemui",
+    "com.android.settings",
+    "com.android.phone",
+    "com.android.providers.settings",
+    "com.android.shell"
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AppManagerTab(
@@ -73,20 +82,16 @@ fun AppManagerTab(
     bottomPadding: Dp = 0.dp,
     modifier: Modifier = Modifier
 ) {
-    val context = LocalContext.current
-    var query by remember { mutableStateOf("") }
-    var filter by remember { mutableIntStateOf(0) } // 0=用户, 1=全部, 2=系统, 3=已冻结
+    var query by rememberSaveable { mutableStateOf("") }
+    var filter by rememberSaveable { mutableIntStateOf(0) } // 0=用户, 1=全部, 2=系统, 3=已冻结
     var multiSelectMode by remember { mutableStateOf(false) }
     var selectedPackages by remember { mutableStateOf(setOf<String>()) }
+    var confirmBatchUninstall by remember { mutableStateOf(false) }
+    var confirmBatchFreeze by remember { mutableStateOf(false) }
 
     val apkPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            var name = "package.apk"
-            context.contentResolver.query(uri, null, null, null, null)?.use { c ->
-                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (idx >= 0 && c.moveToFirst()) name = c.getString(idx)
-            }
-            vm.installApkFromUri(context, uri, name)
+            vm.installApkFromUri(uri)
         }
     }
 
@@ -95,18 +100,20 @@ fun AppManagerTab(
     }
 
     val filtered = remember(state.apps, query, filter) {
-        state.apps.filter { app ->
-            val matchFilter = when (filter) {
-                0 -> !app.isSystem
-                2 -> app.isSystem
-                3 -> !app.isEnabled
-                else -> true
+        state.apps
+            .distinctBy { it.packageName }
+            .filter { app ->
+                val matchFilter = when (filter) {
+                    0 -> !app.isSystem
+                    2 -> app.isSystem
+                    3 -> !app.isEnabled
+                    else -> true
+                }
+                val matchQuery = query.isBlank() ||
+                    app.packageName.contains(query, ignoreCase = true) ||
+                    app.label.contains(query, ignoreCase = true)
+                matchFilter && matchQuery
             }
-            val matchQuery = query.isBlank() ||
-                app.packageName.contains(query, ignoreCase = true) ||
-                app.label.contains(query, ignoreCase = true)
-            matchFilter && matchQuery
-        }
     }
 
     val listPane: @Composable (Modifier) -> Unit = { mod ->
@@ -171,9 +178,21 @@ fun AppManagerTab(
                         .padding(horizontal = 10.dp, vertical = 6.dp)
                 ) {
                     Text("已选 ${selectedPackages.size}", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, color = CalTokens.Ink, modifier = Modifier.weight(1f))
-                    CalSecondaryButton(text = "冻结", height = 28.dp, onClick = { vm.batchSetEnabled(selectedPackages, false); selectedPackages = emptySet(); multiSelectMode = false })
+                    CalSecondaryButton(
+                        text = "冻结",
+                        height = 28.dp,
+                        onClick = {
+                            if (selectedPackages.any { it in CORE_SYSTEM_PACKAGES }) {
+                                confirmBatchFreeze = true
+                            } else {
+                                vm.batchSetEnabled(selectedPackages, false)
+                                selectedPackages = emptySet()
+                                multiSelectMode = false
+                            }
+                        }
+                    )
                     CalSecondaryButton(text = "解冻", height = 28.dp, onClick = { vm.batchSetEnabled(selectedPackages, true); selectedPackages = emptySet(); multiSelectMode = false })
-                    CalDangerOutlineButton(text = "卸载", height = 28.dp, onClick = { vm.batchUninstall(selectedPackages); selectedPackages = emptySet(); multiSelectMode = false })
+                    CalDangerOutlineButton(text = "卸载", height = 28.dp, onClick = { confirmBatchUninstall = true })
                 }
             }
 
@@ -301,6 +320,84 @@ fun AppManagerTab(
             }
         }
     }
+    if (confirmBatchUninstall) {
+        val coreHit = selectedPackages.filter { it in CORE_SYSTEM_PACKAGES }
+        val systemHit = state.apps.filter { it.packageName in selectedPackages && it.isSystem }.map { it.packageName }
+        val preview = selectedPackages.take(5).joinToString("\n") +
+            if (selectedPackages.size > 5) "\n… 等共 ${selectedPackages.size} 个应用" else ""
+        AlertDialog(
+            containerColor = CalTokens.GlassSurfaceStrong,
+            shape = RoundedCornerShape(CalTokens.RadiusSheet),
+            onDismissRequest = { confirmBatchUninstall = false },
+            title = { Text("确认批量卸载 (${selectedPackages.size})", fontWeight = FontWeight.Bold, color = CalTokens.Ink) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (coreHit.isNotEmpty()) {
+                        Text(
+                            "高危警告：所选包含自身或核心系统组件（${coreHit.joinToString("、")}），卸载可能导致系统崩溃或无法启动。",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = CalTokens.Danger
+                        )
+                    } else if (systemHit.isNotEmpty()) {
+                        Text(
+                            "注意：所选包含 ${systemHit.size} 个系统应用，卸载可能影响系统功能。",
+                            fontSize = 13.sp,
+                            color = CalTokens.Danger
+                        )
+                    }
+                    Text("将直接卸载且不保留数据：\n$preview", fontSize = 12.5.sp, color = CalTokens.Ink2)
+                }
+            },
+            confirmButton = {
+                CalDangerOutlineButton(
+                    text = "确认卸载",
+                    height = 38.dp,
+                    onClick = {
+                        vm.batchUninstall(selectedPackages)
+                        selectedPackages = emptySet()
+                        multiSelectMode = false
+                        confirmBatchUninstall = false
+                    }
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmBatchUninstall = false }) { Text("取消", color = CalTokens.Ink2) }
+            }
+        )
+    }
+
+    if (confirmBatchFreeze) {
+        val coreHit = selectedPackages.filter { it in CORE_SYSTEM_PACKAGES }
+        AlertDialog(
+            containerColor = CalTokens.GlassSurfaceStrong,
+            shape = RoundedCornerShape(CalTokens.RadiusSheet),
+            onDismissRequest = { confirmBatchFreeze = false },
+            title = { Text("高危：冻结核心组件", fontWeight = FontWeight.Bold, color = CalTokens.Danger) },
+            text = {
+                Text(
+                    "所选包含自身或核心系统包：${coreHit.joinToString("、")}。\n冻结后可能导致虫枢失联、桌面黑屏或系统异常，是否继续？",
+                    fontSize = 13.sp,
+                    color = CalTokens.Ink2
+                )
+            },
+            confirmButton = {
+                CalDangerOutlineButton(
+                    text = "仍要冻结",
+                    height = 38.dp,
+                    onClick = {
+                        vm.batchSetEnabled(selectedPackages, false)
+                        selectedPackages = emptySet()
+                        multiSelectMode = false
+                        confirmBatchFreeze = false
+                    }
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmBatchFreeze = false }) { Text("取消", color = CalTokens.Ink2) }
+            }
+        )
+    }
 }
 
 @Composable
@@ -310,12 +407,21 @@ private fun AppDetailContent(
     modifier: Modifier = Modifier
 ) {
     var tab by remember { mutableIntStateOf(0) }
+    var pendingAction by remember { mutableStateOf<String?>(null) } // "uninstall" | "clear" | "freeze_core"
     val app = detail.summary
+    val isCorePkg = app.packageName in CORE_SYSTEM_PACKAGES
+    val uniqueComponents = remember(detail.components) {
+        detail.components.distinctBy { "${it.kind}:${it.name}" }
+    }
+    val uniqueAppOps = remember(detail.appOps) {
+        detail.appOps.distinctBy { it.opName }
+    }
 
     Column(modifier = modifier) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(app.label, fontSize = 22.sp, fontWeight = FontWeight.Bold, color = CalTokens.Ink)
             if (app.isEnabled) CalLiveDot(size = 6.dp) else CalBadge("已冻结")
+            if (isCorePkg) CalBadge("核心保护")
         }
         Text(
             text = "${app.packageName} · v${app.versionName.ifBlank { "?" }} (${app.versionCode})",
@@ -325,7 +431,7 @@ private fun AppDetailContent(
         Spacer(Modifier.height(14.dp))
 
         CalSegmentedControl(
-            options = listOf("常用操作", "组件 (${detail.components.size})", "权限 (${detail.appOps.size})"),
+            options = listOf("常用操作", "组件 (${uniqueComponents.size})", "权限 (${uniqueAppOps.size})"),
             selectedIndex = tab,
             onSelect = { tab = it },
             modifier = Modifier.fillMaxWidth()
@@ -337,13 +443,20 @@ private fun AppDetailContent(
                 CalTableFrame {
                     CalTableRow(
                         title = if (app.isEnabled) "冻结应用" else "解冻应用",
-                        subtitle = if (app.isEnabled) "停用应用但保留数据" else "恢复应用正常使用",
+                        subtitle = if (app.isEnabled) {
+                            if (isCorePkg) "警告：核心系统/自身组件，冻结可能导致异常" else "停用应用但保留数据"
+                        } else {
+                            "恢复应用正常使用"
+                        },
                         showBottomDivider = true,
                         trailing = {
                             CalSecondaryButton(
                                 text = if (app.isEnabled) "冻结" else "解冻",
                                 height = 32.dp,
-                                onClick = { vm.setAppEnabled(app.packageName, !app.isEnabled) }
+                                onClick = {
+                                    if (app.isEnabled && isCorePkg) pendingAction = "freeze_core"
+                                    else vm.setAppEnabled(app.packageName, !app.isEnabled)
+                                }
                             )
                         }
                     )
@@ -357,10 +470,10 @@ private fun AppDetailContent(
                     )
                     CalTableRow(
                         title = "清除数据",
-                        subtitle = "清空应用缓存与本地数据",
+                        subtitle = "清空应用缓存与本地数据（不可恢复）",
                         showBottomDivider = true,
                         trailing = {
-                            CalSecondaryButton(text = "清除", height = 32.dp, onClick = { vm.clearAppData(app.packageName) })
+                            CalSecondaryButton(text = "清除", height = 32.dp, onClick = { pendingAction = "clear" })
                         }
                     )
                     CalTableRow(
@@ -373,9 +486,9 @@ private fun AppDetailContent(
                     )
                     CalTableRow(
                         title = "卸载应用",
-                        subtitle = "从设备移除此应用",
+                        subtitle = if (isCorePkg) "高危：自身或核心系统组件" else "从设备移除此应用",
                         trailing = {
-                            CalDangerOutlineButton(text = "卸载", height = 32.dp, onClick = { vm.uninstallApp(app.packageName) })
+                            CalDangerOutlineButton(text = "卸载", height = 32.dp, onClick = { pendingAction = "uninstall" })
                         }
                     )
                 }
@@ -386,7 +499,7 @@ private fun AppDetailContent(
                         .fillMaxSize()
                         .liquidGlass(RoundedCornerShape(CalTokens.RadiusCard), strong = false, borderWidth = 1.dp)
                 ) {
-                    itemsIndexed(detail.components, key = { _, it -> "${it.kind}:${it.name}" }) { idx, comp ->
+                    itemsIndexed(uniqueComponents, key = { _, it -> "${it.kind}:${it.name}" }) { idx, comp ->
                         val kindLabel = when (comp.kind) {
                             ComponentKind.ACTIVITY -> "ACT"
                             ComponentKind.SERVICE -> "SVC"
@@ -397,7 +510,7 @@ private fun AppDetailContent(
                             title = comp.shortName,
                             slug = "[$kindLabel]",
                             subtitle = comp.name,
-                            showBottomDivider = idx < detail.components.lastIndex,
+                            showBottomDivider = idx < uniqueComponents.lastIndex,
                             trailing = {
                                 CalSwitch(
                                     checked = comp.enabled,
@@ -414,7 +527,7 @@ private fun AppDetailContent(
                         .fillMaxSize()
                         .liquidGlass(RoundedCornerShape(CalTokens.RadiusCard), strong = false, borderWidth = 1.dp)
                 ) {
-                    itemsIndexed(detail.appOps, key = { _, it -> it.opName }) { idx, op ->
+                    itemsIndexed(uniqueAppOps, key = { _, it -> it.opName }) { idx, op ->
                         Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp)) {
                             Text(op.opName, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = CalTokens.Ink)
                             Spacer(Modifier.height(6.dp))
@@ -440,12 +553,64 @@ private fun AppDetailContent(
                                 }
                             }
                         }
-                        if (idx < detail.appOps.lastIndex) {
+                        if (idx < uniqueAppOps.lastIndex) {
                             HorizontalDivider(thickness = 1.dp, color = CalTokens.Hairline)
                         }
                     }
                 }
             }
         }
+    }
+
+    if (pendingAction != null) {
+        val action = pendingAction
+        val (titleText, bodyText, confirmText) = when (action) {
+            "clear" -> Triple(
+                "确认清除数据",
+                buildString {
+                    if (isCorePkg) append("高危警告：${app.packageName} 为自身或核心系统组件。\n")
+                    append("将永久清空 ${app.label} (${app.packageName}) 的全部本地数据与登录状态，是否继续？")
+                },
+                "确认清除"
+            )
+            "freeze_core" -> Triple(
+                "高危：冻结核心组件",
+                "${app.label} (${app.packageName}) 是虫枢自身或核心系统组件，冻结后可能导致失联或系统异常，确认继续？",
+                "仍要冻结"
+            )
+            else -> Triple(
+                "确认卸载应用",
+                buildString {
+                    if (isCorePkg) append("高危警告：这是自身或核心系统组件，卸载可能造成系统无法启动！\n")
+                    else if (app.isSystem) append("注意：这是系统应用，卸载可能影响系统功能。\n")
+                    append("将卸载 ${app.label} (${app.packageName}) 且不保留数据，是否继续？")
+                },
+                "确认卸载"
+            )
+        }
+        AlertDialog(
+            containerColor = CalTokens.GlassSurfaceStrong,
+            shape = RoundedCornerShape(CalTokens.RadiusSheet),
+            onDismissRequest = { pendingAction = null },
+            title = { Text(titleText, fontWeight = FontWeight.Bold, color = if (isCorePkg) CalTokens.Danger else CalTokens.Ink) },
+            text = { Text(bodyText, fontSize = 13.sp, color = CalTokens.Ink2) },
+            confirmButton = {
+                CalDangerOutlineButton(
+                    text = confirmText,
+                    height = 38.dp,
+                    onClick = {
+                        when (action) {
+                            "clear" -> vm.clearAppData(app.packageName)
+                            "freeze_core" -> vm.setAppEnabled(app.packageName, false)
+                            else -> vm.uninstallApp(app.packageName)
+                        }
+                        pendingAction = null
+                    }
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingAction = null }) { Text("取消", color = CalTokens.Ink2) }
+            }
+        )
     }
 }

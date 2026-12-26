@@ -28,34 +28,36 @@ android {
     }
 }
 
-val copyDexToAppAssets = { variantName: String ->
+val registerExportDexTask = { variantName: String ->
     val cap = variantName.replaceFirstChar { it.uppercase() }
-    val outDexDir = file("${rootProject.rootDir.path}/app/src/main/assets")
-    tasks.named("assemble$cap").configure {
+    val apkDirProvider = layout.buildDirectory.dir("outputs/apk/$variantName")
+    val outDexFile = rootProject.file("app/build/generated/remoteAgentAssets/$variantName/remote_agent.dex")
+    tasks.register("export${cap}RemoteAgentDex") {
+        dependsOn("assemble$cap")
+        inputs.dir(apkDirProvider)
+        outputs.file(outDexFile)
         doLast {
-            val apkDir = layout.buildDirectory.dir("outputs/apk/$variantName").get().asFile
+            val apkDir = apkDirProvider.get().asFile
             val apk = apkDir.walkTopDown().firstOrNull { it.extension == "apk" }
                 ?: error("No APK produced by :remote-agent:$variantName in $apkDir")
-            outDexDir.mkdirs()
-            val zip = ZipFile(apk)
-            zip.use { zf ->
+            outDexFile.parentFile.mkdirs()
+            ZipFile(apk).use { zf ->
                 val dexEntries = zf.entries().asSequence().filter { it.name.endsWith(".dex") }.toList()
                 check(dexEntries.size == 1) {
                     "Expected single dex for remote_agent.dex, got ${dexEntries.map { it.name }}"
                 }
-                val target = File(outDexDir, "remote_agent.dex")
                 zf.getInputStream(dexEntries.single()).use { input ->
-                    target.outputStream().use { output -> input.copyTo(output) }
+                    outDexFile.outputStream().use { output -> input.copyTo(output) }
                 }
-                logger.lifecycle("Copied ${dexEntries.single().name} -> ${target.absolutePath} (${target.length()} bytes)")
+                logger.lifecycle("Exported ${dexEntries.single().name} -> ${outDexFile.absolutePath} (${outDexFile.length()} bytes)")
             }
         }
     }
 }
 
 afterEvaluate {
-    copyDexToAppAssets("debug")
-    copyDexToAppAssets("release")
+    registerExportDexTask("debug")
+    registerExportDexTask("release")
 }
 
 dependencies {

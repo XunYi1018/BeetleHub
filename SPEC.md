@@ -19,14 +19,14 @@
   - `HiddenApiPrivilegedOps`（在 `uid=2000` 进程下直调系统 `PackageManager`/`IPackageManager` 与 `AppOpsManager`/`IAppOpsService`）。
   - `ShellFallbackPrivilegedOps`（受限目标的纯 `pm` / `appops` / `dumpsys` 兜底实现）。
   - JSON-Line RPC 编解码（Gson），供远端 `remote_agent.dex` 经 stdio 通信。
-- `:remote-agent`：无 UI 微型单 dex 代理（构建产物自动复制至 `app/src/main/assets/remote_agent.dex`）
+- `:remote-agent`：无 UI 微型单 dex 代理（构建产物按变体输出至 `app/build/generated/remoteAgentAssets/<variant>/remote_agent.dex` 并通过 `sourceSets` 注入，避免并发构建污染）
   - 由 `RemoteAdbBackend` 按需推送到远端 `/data/local/tmp/shizuku_hub_agent.dex`，用 `app_process` 启动，断开自动清理。
 - `:app`：纯 Jetpack Compose + Material 3 替代壳层
   - 原生二进制：`libshizuku.so`（`useLegacyPackaging = true` 保证解压到 `nativeLibraryDir`）、`libadb.so`。
   - 完整保留 `ShizukuManagerProvider`（`authorities="${applicationId}.shizuku"`）、`RequestPermissionActivity`、`ShellRequestHandlerActivity`、`ShizukuReceiver`、`BootCompleteReceiver`、`AdbPairingService`、`ShizukuTileService`。
 
 ### 2.2 统一后端抽象（`DeviceBackend`）
-- `LocalShizukuBackend`：直通本机 Shizuku Binder（`UserService` 托管 `HiddenApiPrivilegedOps` + 本机 `sh`/Shizuku 终端）。
+- `LocalShizukuBackend`：直通本机 Shizuku Binder（当前通过 `ShizukuShellHelper` 调起 `uid=2000` Shell 并配合 `ShellFallbackPrivilegedOps` 实现应用管理；后续迭代可平滑升级为 `UserService` 托管 `HiddenApiPrivilegedOps`）。
 - `RemoteAdbBackend`：经 `:adb-core` 连接局域网 Wi-Fi（TCP/TLS，后续阶段补齐 USB OTG 真机适配），优先拉起 `remote_agent.dex`，不可用时自动降级为 `ShellFallbackPrivilegedOps`。
 
 ## 3. v1 极客精简版功能边界

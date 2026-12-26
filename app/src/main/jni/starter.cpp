@@ -131,6 +131,22 @@ static void start_server(const char *path, const char *main_class, const char *p
                 dup2(fd, STDERR_FILENO);
                 if (fd > 2) close(fd);
             }
+            // 关闭从父进程继承的 >= 3 的非 O_CLOEXEC 文件描述符，避免管道/套接字泄漏给 shizuku_server
+            DIR *fd_dir = opendir("/proc/self/fd");
+            if (fd_dir != nullptr) {
+                int dir_fd = dirfd(fd_dir);
+                struct dirent *entry;
+                while ((entry = readdir(fd_dir)) != nullptr) {
+                    if (entry->d_name[0] == '.') continue;
+                    char *endp = nullptr;
+                    long child_fd = strtol(entry->d_name, &endp, 10);
+                    if (endp == entry->d_name || *endp != '\0') continue;
+                    if (child_fd >= 3 && child_fd != dir_fd) {
+                        close(static_cast<int>(child_fd));
+                    }
+                }
+                closedir(fd_dir);
+            }
             run_server(path, main_class, process_name);
         }
         default: {
@@ -238,6 +254,18 @@ int main(int argc, char *argv[]) {
 
         if (strcmp(SERVER_NAME, name) != 0)
             return;
+
+        // 二次校验可执行文件为 app_process，降低 root 下误杀同名进程风险
+        char exe_link[64];
+        char exe_target[PATH_MAX]{0};
+        snprintf(exe_link, sizeof(exe_link), "/proc/%d/exe", pid);
+        ssize_t n = readlink(exe_link, exe_target, sizeof(exe_target) - 1);
+        if (n > 0) {
+            exe_target[n] = '\0';
+            if (strncmp(exe_target, "/system/bin/app_process", strlen("/system/bin/app_process")) != 0) {
+                return;
+            }
+        }
 
         if (kill(pid, SIGKILL) == 0)
             printf("info: killed %d (%s)\n", pid, name);

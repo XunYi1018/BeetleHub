@@ -36,6 +36,7 @@ enum class ThemeMode(val label: String) {
 
 object HubPrefs {
     private const val PREF_NAME = "shizuku_adb_hub"
+    private const val CE_PREF_NAME = "shizuku_adb_hub_ce"
     private const val KEY_AUTO_REVIVE = "auto_revive"
     private const val KEY_AUTO_DISABLE_WIFI_ADB = "auto_disable_wifi_adb"
     private const val KEY_AUTO_ENABLE_TCPIP_5555 = "auto_enable_tcpip_5555"
@@ -44,19 +45,62 @@ object HubPrefs {
     private const val KEY_THEME_MODE = "theme_mode"
     private const val KEY_SAVED_DEVICES = "saved_devices"
     private const val KEY_CUSTOM_SCRIPTS = "custom_scripts"
+    private const val KEY_CE_MIGRATED = "ce_data_migrated_v1"
 
     private val gson = Gson()
     lateinit var prefs: SharedPreferences
         private set
 
+    @Volatile
+    private var cePrefs: SharedPreferences? = null
+
+    @Volatile
+    private var appContext: Context? = null
+
     fun init(context: Context) {
-        // 使用 Device-Protected (DE) 存储，避免 Direct Boot 未解锁前触发 IllegalStateException 崩坏
-        val deCtx = context.createDeviceProtectedStorageContext()
-        val um = context.getSystemService(UserManager::class.java)
-        if (um?.isUserUnlocked != false) {
-            runCatching { deCtx.moveSharedPreferencesFrom(context, PREF_NAME) }
+        val app = context.applicationContext ?: context
+        appContext = app
+        // DE 存储仅承载 Direct Boot 引导所需开关、主题与 AndroidKeyStore 加密后的 adbkey 密文
+        val deCtx = app.createDeviceProtectedStorageContext()
+        val um = app.getSystemService(UserManager::class.java)
+        val unlocked = um?.isUserUnlocked != false
+        if (unlocked) {
+            runCatching { deCtx.moveSharedPreferencesFrom(app, PREF_NAME) }
         }
         prefs = deCtx.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        if (unlocked) {
+            ensureCePrefs(app)
+        }
+    }
+
+    private fun ensureCePrefs(context: Context? = appContext): SharedPreferences? {
+        cePrefs?.let { return it }
+        val ctx = context ?: return null
+        val um = ctx.getSystemService(UserManager::class.java)
+        if (um?.isUserUnlocked == false) return null
+        val ce = runCatching {
+            ctx.getSharedPreferences(CE_PREF_NAME, Context.MODE_PRIVATE)
+        }.getOrNull() ?: return null
+        if (!prefs.getBoolean(KEY_CE_MIGRATED, false)) {
+            val savedDevices = prefs.getString(KEY_SAVED_DEVICES, null)
+            val customScripts = prefs.getString(KEY_CUSTOM_SCRIPTS, null)
+            val ceEditor = ce.edit()
+            if (savedDevices != null && !ce.contains(KEY_SAVED_DEVICES)) {
+                ceEditor.putString(KEY_SAVED_DEVICES, savedDevices)
+            }
+            if (customScripts != null && !ce.contains(KEY_CUSTOM_SCRIPTS)) {
+                ceEditor.putString(KEY_CUSTOM_SCRIPTS, customScripts)
+            }
+            if (ceEditor.commit()) {
+                prefs.edit()
+                    .remove(KEY_SAVED_DEVICES)
+                    .remove(KEY_CUSTOM_SCRIPTS)
+                    .putBoolean(KEY_CE_MIGRATED, true)
+                    .apply()
+            }
+        }
+        cePrefs = ce
+        return ce
     }
 
     var autoReviveEnabled: Boolean
@@ -67,8 +111,12 @@ object HubPrefs {
         get() = prefs.getBoolean(KEY_AUTO_DISABLE_WIFI_ADB, true)
         set(value) = prefs.edit().putBoolean(KEY_AUTO_DISABLE_WIFI_ADB, value).apply()
 
+    /**
+     * 注意：adbd 执行 `tcpip:5555` 后实际监听 `0.0.0.0:5555`（局域网可达），并非仅限回环 `127.0.0.1`。
+     * 默认关闭，仅在用户知情并主动开启时启用。
+     */
     var autoEnableTcpIp5555: Boolean
-        get() = prefs.getBoolean(KEY_AUTO_ENABLE_TCPIP_5555, true)
+        get() = prefs.getBoolean(KEY_AUTO_ENABLE_TCPIP_5555, false)
         set(value) = prefs.edit().putBoolean(KEY_AUTO_ENABLE_TCPIP_5555, value).apply()
 
     var persistentTcpIpActivated: Boolean
@@ -88,7 +136,8 @@ object HubPrefs {
         set(value) = prefs.edit().putString(KEY_THEME_MODE, value.name).apply()
 
     fun getSavedDevices(): List<SavedDevice> {
-        val raw = prefs.getString(KEY_SAVED_DEVICES, null) ?: return emptyList()
+        val store = ensureCePrefs() ?: return emptyList()
+        val raw = store.getString(KEY_SAVED_DEVICES, null) ?: return emptyList()
         return runCatching {
             val type = object : TypeToken<List<SavedDevice>>() {}.type
             gson.fromJson<List<SavedDevice>>(raw, type) ?: emptyList()
@@ -96,11 +145,13 @@ object HubPrefs {
     }
 
     fun saveDevices(devices: List<SavedDevice>) {
-        prefs.edit().putString(KEY_SAVED_DEVICES, gson.toJson(devices)).apply()
+        val store = ensureCePrefs() ?: return
+        store.edit().putString(KEY_SAVED_DEVICES, gson.toJson(devices)).apply()
     }
 
     fun getCustomScripts(): List<QuickScript> {
-        val raw = prefs.getString(KEY_CUSTOM_SCRIPTS, null) ?: return emptyList()
+        val store = ensureCePrefs() ?: return emptyList()
+        val raw = store.getString(KEY_CUSTOM_SCRIPTS, null) ?: return emptyList()
         return runCatching {
             val type = object : TypeToken<List<QuickScript>>() {}.type
             gson.fromJson<List<QuickScript>>(raw, type) ?: emptyList()
@@ -108,7 +159,8 @@ object HubPrefs {
     }
 
     fun saveCustomScripts(scripts: List<QuickScript>) {
-        prefs.edit().putString(KEY_CUSTOM_SCRIPTS, gson.toJson(scripts)).apply()
+        val store = ensureCePrefs() ?: return
+        store.edit().putString(KEY_CUSTOM_SCRIPTS, gson.toJson(scripts)).apply()
     }
 
     val builtInScripts: List<QuickScript> = listOf(

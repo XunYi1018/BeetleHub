@@ -29,6 +29,7 @@ interface AdbTransport : Closeable {
     fun open()
     fun readMessage(): AdbMessage
     fun writeMessage(message: AdbMessage)
+    fun setReadTimeout(timeoutMs: Int) {}
     fun upgradeToTls(key: AdbKey, host: String, port: Int) {
         throw UnsupportedOperationException("TLS upgrade not supported by $label")
     }
@@ -47,9 +48,18 @@ class TcpAdbTransport(
     override val label: String = "tcp:$host:$port"
     override val supportsTlsUpgrade: Boolean = true
 
+    private val writeLock = Any()
+
+    @Volatile
     private var socket: Socket? = null
+
+    @Volatile
     private var tlsSocket: SSLSocket? = null
+
+    @Volatile
     private var input: DataInputStream? = null
+
+    @Volatile
     private var output: DataOutputStream? = null
 
     override val isOpen: Boolean
@@ -60,18 +70,35 @@ class TcpAdbTransport(
         sock.tcpNoDelay = true
         sock.connect(InetSocketAddress(host, port), connectTimeoutMs)
         if (readTimeoutMs > 0) sock.soTimeout = readTimeoutMs
-        socket = sock
-        input = DataInputStream(sock.getInputStream())
-        output = DataOutputStream(sock.getOutputStream())
+        synchronized(writeLock) {
+            socket = sock
+            input = DataInputStream(sock.getInputStream())
+            output = DataOutputStream(sock.getOutputStream())
+        }
+    }
+
+    override fun setReadTimeout(timeoutMs: Int) {
+        val safeTimeout = timeoutMs.coerceAtLeast(0)
+        runCatching { socket?.soTimeout = safeTimeout }
+        runCatching { tlsSocket?.soTimeout = safeTimeout }
     }
 
     override fun upgradeToTls(key: AdbKey, host: String, port: Int) {
         val base = socket ?: throw AdbException("Socket not connected")
         val ssl = key.sslContext.socketFactory.createSocket(base, host, port, true) as SSLSocket
-        ssl.startHandshake()
-        tlsSocket = ssl
-        input = DataInputStream(ssl.inputStream)
-        output = DataOutputStream(ssl.outputStream)
+        if (base.soTimeout > 0) ssl.soTimeout = base.soTimeout
+        try {
+            ssl.startHandshake()
+            key.verifyOrPinPeerCertificate(ssl, host, port)
+        } catch (t: Throwable) {
+            runCatching { ssl.close() }
+            throw t
+        }
+        synchronized(writeLock) {
+            tlsSocket = ssl
+            input = DataInputStream(ssl.inputStream)
+            output = DataOutputStream(ssl.outputStream)
+        }
     }
 
     override fun readMessage(): AdbMessage {
@@ -79,22 +106,33 @@ class TcpAdbTransport(
         return AdbMessage.readFrom(stream)
     }
 
-    @Synchronized
     override fun writeMessage(message: AdbMessage) {
-        val stream = output ?: throw AdbException("Transport $label not open")
-        stream.write(message.toByteArray())
-        stream.flush()
+        synchronized(writeLock) {
+            val stream = output ?: throw AdbException("Transport $label not open")
+            stream.write(message.toByteArray())
+            stream.flush()
+        }
     }
 
     override fun close() {
-        runCatching { input?.close() }
-        runCatching { output?.close() }
-        runCatching { tlsSocket?.close() }
-        runCatching { socket?.close() }
-        input = null
-        output = null
-        tlsSocket = null
-        socket = null
+        val inRef: DataInputStream?
+        val outRef: DataOutputStream?
+        val tlsRef: SSLSocket?
+        val sockRef: Socket?
+        synchronized(writeLock) {
+            inRef = input
+            outRef = output
+            tlsRef = tlsSocket
+            sockRef = socket
+            input = null
+            output = null
+            tlsSocket = null
+            socket = null
+        }
+        runCatching { inRef?.close() }
+        runCatching { outRef?.close() }
+        runCatching { tlsRef?.close() }
+        runCatching { sockRef?.close() }
     }
 }
 

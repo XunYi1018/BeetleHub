@@ -1,5 +1,7 @@
 package moe.shizuku.manager.ui.theme
 
+import android.animation.ValueAnimator
+import android.os.PowerManager
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
@@ -64,6 +66,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -82,17 +85,30 @@ fun CalLiquidBackdrop(modifier: Modifier = Modifier) {
     val orbA = CalTokens.AmbientOrbA
     val orbB = CalTokens.AmbientOrbB
     val orbC = CalTokens.AmbientOrbC
+    val context = LocalContext.current
+    val animateBackdrop = remember(context) {
+        val powerSave = runCatching {
+            context.getSystemService(PowerManager::class.java)?.isPowerSaveMode == true
+        }.getOrDefault(false)
+        val animatorsEnabled = runCatching { ValueAnimator.areAnimatorsEnabled() }.getOrDefault(true)
+        !powerSave && animatorsEnabled
+    }
 
-    val transition = rememberInfiniteTransition(label = "liquidBackdrop")
-    val phase by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = (Math.PI * 2.0).toFloat(),
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 18000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "liquidPhase"
-    )
+    val phase = if (animateBackdrop) {
+        val transition = rememberInfiniteTransition(label = "liquidBackdrop")
+        val animPhase by transition.animateFloat(
+            initialValue = 0f,
+            targetValue = (Math.PI * 2.0).toFloat(),
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 18000, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "liquidPhase"
+        )
+        animPhase
+    } else {
+        0f
+    }
 
     Canvas(
         modifier = modifier
@@ -162,9 +178,17 @@ fun Modifier.liquidGlass(
     val borderEnd = CalTokens.GlassBorderEnd
     val shadowColor = if (CalTokens.isDark) Color(0x66000000) else Color(0x1F0F172A)
 
-    val borderBrush = Brush.linearGradient(
-        colors = listOf(borderStart, borderEnd, borderStart.copy(alpha = borderStart.alpha * 0.55f))
-    )
+    val borderBrush = remember(borderStart, borderEnd) {
+        Brush.linearGradient(
+            colors = listOf(borderStart, borderEnd, borderStart.copy(alpha = borderStart.alpha * 0.55f))
+        )
+    }
+    val sheenBrush = remember(sheen) {
+        Brush.verticalGradient(
+            0f to sheen,
+            0.32f to Color.Transparent
+        )
+    }
 
     this
         .then(
@@ -183,12 +207,7 @@ fun Modifier.liquidGlass(
         .clip(shape)
         .background(fill)
         .drawBehind {
-            drawRect(
-                brush = Brush.verticalGradient(
-                    0f to sheen,
-                    0.32f to Color.Transparent
-                )
-            )
+            drawRect(brush = sheenBrush)
         }
         .border(borderWidth, borderBrush, shape)
 }

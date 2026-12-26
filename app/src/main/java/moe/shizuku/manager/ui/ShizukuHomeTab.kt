@@ -54,6 +54,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -96,7 +97,7 @@ fun ShizukuHomeTab(
     val guide = snap.oemGuide
 
     var showDirectPairDialog by remember { mutableStateOf(false) }
-    var showAuthSubpage by remember { mutableStateOf(false) }
+    var showAuthSubpage by rememberSaveable { mutableStateOf(false) }
     var selectedBrandIdx by remember(guide.family) {
         mutableIntStateOf(
             when (guide.family) {
@@ -139,7 +140,12 @@ fun ShizukuHomeTab(
 
     fun startPairingServiceAndOpenWireless() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            context.startForegroundService(AdbPairingService.startIntent(context))
+            runCatching {
+                context.startForegroundService(AdbPairingService.startIntent(context))
+            }.onFailure {
+                vm.showBanner("无法启动无线配对服务：${it.message ?: "请检查后台启动与通知权限"}")
+                return
+            }
             vm.openOemWirelessDebug(context)
         }
     }
@@ -539,9 +545,9 @@ fun ShizukuHomeTab(
                         title = "断网防掉线",
                         slug = if (state.tcpIp5555Alive) "· 已开启" else null,
                         subtitle = if (state.tcpIp5555Alive) {
-                            "已开启，重启前断网可用（仅限已授权密钥访问，勿在公共 Wi-Fi 点未知弹窗）"
+                            "当前监听 0.0.0.0:5555（局域网可达，受 RSA 公钥鉴权保护）；公共 Wi-Fi 环境下建议及时关闭"
                         } else {
-                            "无线激活后一键开启，断网不掉授权（公共 Wi-Fi 勿点未知授权弹窗）"
+                            "无线激活后可开启 tcpip:5555（实际监听 0.0.0.0:5555，局域网可达，公共 Wi-Fi 勿点未知授权弹窗）"
                         },
                         showBottomDivider = true,
                         leading = {
@@ -551,12 +557,28 @@ fun ShizukuHomeTab(
                             )
                         },
                         trailing = {
-                            CalSecondaryButton(
-                                text = if (state.tcpIp5555Alive) "验证" else "一键开启",
-                                height = 32.dp,
-                                contentPadding = PaddingValues(horizontal = 12.dp),
-                                onClick = { vm.activatePersistentTcpIp5555WithConsole() }
-                            )
+                            if (state.tcpIp5555Alive) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    CalDangerOutlineButton(
+                                        text = "关闭 5555",
+                                        height = 32.dp,
+                                        onClick = { vm.disableTcpIp5555() }
+                                    )
+                                    CalSecondaryButton(
+                                        text = "验证",
+                                        height = 32.dp,
+                                        contentPadding = PaddingValues(horizontal = 10.dp),
+                                        onClick = { vm.activatePersistentTcpIp5555WithConsole() }
+                                    )
+                                }
+                            } else {
+                                CalSecondaryButton(
+                                    text = "一键开启",
+                                    height = 32.dp,
+                                    contentPadding = PaddingValues(horizontal = 12.dp),
+                                    onClick = { vm.activatePersistentTcpIp5555WithConsole() }
+                                )
+                            }
                         }
                     )
 
@@ -628,7 +650,7 @@ fun ShizukuHomeTab(
                         trailing = {
                             CalSwitch(
                                 checked = snap.wirelessDebugEnabled,
-                                onCheckedChange = { vm.toggleWirelessDebuggingDirect(context, it) }
+                                onCheckedChange = { vm.toggleWirelessDebuggingDirect(it) }
                             )
                         }
                     )
@@ -840,6 +862,7 @@ fun ShizukuHomeTab(
     if (showDirectPairDialog) {
         var portText by remember { mutableStateOf(state.discoveredPairingPort?.toString().orEmpty()) }
         var codeText by remember { mutableStateOf("") }
+        var errorText by remember { mutableStateOf<String?>(null) }
         LaunchedEffect(state.discoveredPairingPort) {
             if (portText.isBlank() && state.discoveredPairingPort != null) {
                 portText = state.discoveredPairingPort.toString()
@@ -859,8 +882,8 @@ fun ShizukuHomeTab(
                     )
                     OutlinedTextField(
                         value = portText,
-                        onValueChange = { portText = it.filter(Char::isDigit) },
-                        label = { Text("配对端口") },
+                        onValueChange = { portText = it.filter(Char::isDigit).take(5); errorText = null },
+                        label = { Text("配对端口 (1-65535)") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         singleLine = true,
                         shape = RoundedCornerShape(CalTokens.RadiusCell),
@@ -869,7 +892,7 @@ fun ShizukuHomeTab(
                     )
                     OutlinedTextField(
                         value = codeText,
-                        onValueChange = { codeText = it.filter(Char::isDigit).take(6) },
+                        onValueChange = { codeText = it.filter(Char::isDigit).take(6); errorText = null },
                         label = { Text("6 位配对码") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         singleLine = true,
@@ -877,6 +900,9 @@ fun ShizukuHomeTab(
                         colors = calOutlinedTextFieldColors(),
                         modifier = Modifier.fillMaxWidth()
                     )
+                    if (errorText != null) {
+                        Text(errorText.orEmpty(), fontSize = 12.5.sp, color = CalTokens.Danger)
+                    }
                 }
             },
             confirmButton = {
@@ -885,9 +911,13 @@ fun ShizukuHomeTab(
                     height = 40.dp,
                     onClick = {
                         val port = portText.toIntOrNull()
-                        if (port != null && codeText.length >= 4) {
-                            vm.pairLocalInApp(port, codeText)
-                            showDirectPairDialog = false
+                        when {
+                            port == null || port !in 1..65535 -> errorText = "请输入有效配对端口（1–65535）"
+                            codeText.length != 6 || !codeText.all(Char::isDigit) -> errorText = "请输入完整的 6 位数字配对码"
+                            else -> {
+                                vm.pairLocalInApp(port, codeText)
+                                showDirectPairDialog = false
+                            }
                         }
                     }
                 )

@@ -7,6 +7,7 @@ import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.shizukuhub.backend.DeviceBackend
@@ -17,14 +18,20 @@ import dev.shizukuhub.privileged.AppDetail
 import dev.shizukuhub.privileged.AppOpMode
 import dev.shizukuhub.privileged.AppSummary
 import dev.shizukuhub.privileged.ShellFallbackPrivilegedOps
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import moe.shizuku.manager.HubPrefs
 import moe.shizuku.manager.QuickScript
 import moe.shizuku.manager.SavedDevice
@@ -112,6 +119,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var mdnsDiscovery: AdbMdns? = null
     private var shellSession: ShellSessionHandle? = null
     private var shellCollectJob: Job? = null
+    private val terminalMutex = Mutex()
+    private var lastBackendId: String = DeviceManager.activeBackend.value.id
+    private var loadAppsJob: Job? = null
+    private var appDetailJob: Job? = null
 
     private val binderListener = Shizuku.OnBinderReceivedListener {
         refreshShizukuStatus()
@@ -130,11 +141,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         Shizuku.addBinderDeadListener(binderDeadListener)
         viewModelScope.launch {
             DeviceManager.activeBackend.collect { backend ->
+                val displayName = if (backend.id == "local") "本机 / Shizuku" else backend.name
+                val changed = backend.id != lastBackendId
+                lastBackendId = backend.id
                 _state.update {
                     it.copy(
                         activeBackendId = backend.id,
-                        activeBackendName = if (backend.id == "local") "本机 / Shizuku" else backend.name
+                        activeBackendName = displayName
                     )
+                }
+                if (changed) {
+                    viewModelScope.launch(Dispatchers.IO) {
+                        resetTerminalSession(notice = "[已切换至：$displayName，旧终端会话已断开]")
+                    }
                 }
             }
         }
@@ -157,6 +176,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clearBanner() {
         _state.update { it.copy(statusBanner = null) }
+    }
+
+    fun showBanner(message: String) {
+        _state.update { it.copy(statusBanner = message) }
     }
 
     fun setThemeMode(mode: ThemeMode) {
@@ -303,15 +326,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(statusBanner = msg) }
     }
 
-    fun toggleWirelessDebuggingDirect(context: Context, enable: Boolean) {
+    fun toggleWirelessDebuggingDirect(enable: Boolean) {
+        val appCtx = getApplication<Application>()
         viewModelScope.launch(Dispatchers.IO) {
-            val (_, msg) = OemDebugNavigator.toggleWirelessDebuggingDirect(context, enable)
+            val (_, msg) = OemDebugNavigator.toggleWirelessDebuggingDirect(appCtx, enable)
             _state.update {
                 it.copy(
                     statusBanner = msg,
-                    debugSnapshot = OemDebugNavigator.readSnapshot(context)
+                    debugSnapshot = OemDebugNavigator.readSnapshot(appCtx)
                 )
             }
+        }
+    }
+
+    fun disableTcpIp5555() {
+        val appCtx = getApplication<Application>()
+        viewModelScope.launch(Dispatchers.IO) {
+            _state.update { it.copy(busyMessage = "正在关闭网络调试 (tcpip:5555)…") }
+            val (_, msg) = AutoReviveController.disableTcpIp5555(appCtx)
+            _state.update { it.copy(busyMessage = null, statusBanner = msg) }
+            refreshEnvironment()
         }
     }
 
@@ -491,13 +525,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun saveAndConnectDevice(name: String, host: String, port: Int) {
         viewModelScope.launch(Dispatchers.IO) {
+            val trimmedHost = host.trim()
+            val existingList = HubPrefs.getSavedDevices()
+            val existing = existingList.firstOrNull { it.host == trimmedHost && it.port == port }
             val device = SavedDevice(
-                id = UUID.randomUUID().toString().take(8),
-                name = name.ifBlank { "$host:$port" },
-                host = host.trim(),
+                id = existing?.id ?: UUID.randomUUID().toString().take(8),
+                name = name.trim().ifBlank { existing?.name ?: "$trimmedHost:$port" },
+                host = trimmedHost,
                 port = port
             )
-            val updated = HubPrefs.getSavedDevices().filterNot { it.host == device.host && it.port == device.port } + device
+            val updated = existingList.filterNot { it.host == device.host && it.port == device.port } + device
             HubPrefs.saveDevices(updated)
             _state.update { it.copy(savedDevices = updated, busyMessage = "正在连接 ${device.name}…") }
             val res = DeviceManager.connectAndSelectRemote(getApplication(), device)
@@ -532,75 +569,148 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun deleteSavedDevice(device: SavedDevice) {
-        DeviceManager.removeRemote(device.id)
-        _state.update { it.copy(savedDevices = HubPrefs.getSavedDevices()) }
+        viewModelScope.launch(Dispatchers.IO) {
+            DeviceManager.removeRemote(device.id)
+            _state.update { it.copy(savedDevices = HubPrefs.getSavedDevices()) }
+        }
     }
     // endregion
 
     // region Terminal & Scripts
-    fun ensureTerminalConnected() {
-        if (shellSession?.isAlive == true) return
-        viewModelScope.launch(Dispatchers.IO) {
+    private fun appendTerminalLines(current: List<String>, rawChunk: String): List<String> {
+        val normalized = rawChunk.replace("\r\n", "\n").replace("\r", "\n").split('\n')
+        val sanitized = normalized
+            .filter { it.isNotEmpty() }
+            .map { line ->
+                if (line.length > MAX_TERMINAL_LINE_CHARS) {
+                    line.take(MAX_TERMINAL_LINE_CHARS) + "… [已截断]"
+                } else {
+                    line
+                }
+            }
+        return if (sanitized.isEmpty()) current else (current + sanitized).takeLast(MAX_TERMINAL_LINES)
+    }
+
+    private suspend fun resetTerminalSession(notice: String? = null) {
+        val oldSession = terminalMutex.withLock {
+            shellCollectJob?.cancel()
+            shellCollectJob = null
+            val old = shellSession
+            shellSession = null
+            old
+        }
+        runCatching { oldSession?.close() }
+        _state.update { cur ->
+            val nextLines = if (notice != null) {
+                (cur.terminalLines + notice).takeLast(MAX_TERMINAL_LINES)
+            } else {
+                cur.terminalLines
+            }
+            cur.copy(terminalConnected = false, terminalLines = nextLines)
+        }
+    }
+
+    private suspend fun ensureTerminalConnectedLocked(): ShellSessionHandle? {
+        return terminalMutex.withLock {
+            val current = shellSession
+            if (current != null && current.isAlive) return@withLock current
             val backend = DeviceManager.activeBackend.value
-            runCatching {
+            try {
                 val session = backend.openShell()
-                shellSession?.close()
+                shellCollectJob?.cancel()
+                runCatching { current?.close() }
                 shellSession = session
                 _state.update {
                     it.copy(
                         terminalConnected = true,
-                        terminalLines = it.terminalLines + "[connected: ${backend.name}]"
+                        terminalLines = (it.terminalLines + "[connected: ${backend.name}]").takeLast(MAX_TERMINAL_LINES)
                     )
                 }
-                shellCollectJob?.cancel()
                 shellCollectJob = viewModelScope.launch(Dispatchers.IO) {
-                    session.output.collect { chunk ->
-                        val lines = chunk.replace("\r\n", "\n").replace("\r", "\n").split('\n')
-                        _state.update { cur ->
-                            val merged = (cur.terminalLines + lines.filter { it.isNotEmpty() }).takeLast(600)
-                            cur.copy(terminalLines = merged)
+                    try {
+                        session.output.collect { chunk ->
+                            _state.update { cur ->
+                                cur.copy(terminalLines = appendTerminalLines(cur.terminalLines, chunk))
+                            }
+                        }
+                        if (shellSession === session) {
+                            _state.update {
+                                it.copy(
+                                    terminalConnected = false,
+                                    terminalLines = (it.terminalLines + "[disconnected]").takeLast(MAX_TERMINAL_LINES)
+                                )
+                            }
+                        }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        if (shellSession === session) {
+                            _state.update {
+                                it.copy(
+                                    terminalConnected = false,
+                                    terminalLines = (it.terminalLines + "[error: ${t.message}]").takeLast(MAX_TERMINAL_LINES)
+                                )
+                            }
                         }
                     }
-                    _state.update { it.copy(terminalConnected = false, terminalLines = it.terminalLines + "[disconnected]") }
                 }
-            }.onFailure { err ->
+                session
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (err: Throwable) {
                 _state.update {
                     it.copy(
                         terminalConnected = false,
-                        terminalLines = it.terminalLines + "[error: ${err.message}]"
+                        terminalLines = (it.terminalLines + "[error: ${err.message}]").takeLast(MAX_TERMINAL_LINES)
                     )
                 }
+                null
             }
+        }
+    }
+
+    fun ensureTerminalConnected() {
+        viewModelScope.launch(Dispatchers.IO) {
+            ensureTerminalConnectedLocked()
         }
     }
 
     fun sendTerminalCommand(cmd: String) {
         val trimmed = cmd.trim()
         if (trimmed.isEmpty()) return
-        if (shellSession?.isAlive != true) {
-            ensureTerminalConnected()
-        }
         _state.update { cur ->
             val history = (listOf(trimmed) + cur.commandHistory.filterNot { it == trimmed }).take(50)
             cur.copy(
                 commandHistory = history,
-                terminalLines = (cur.terminalLines + "$ $trimmed").takeLast(600)
+                terminalLines = appendTerminalLines(cur.terminalLines, "$ $trimmed")
             )
         }
-        shellSession?.sendCommand(trimmed)
+        viewModelScope.launch(Dispatchers.IO) {
+            val session = ensureTerminalConnectedLocked() ?: return@launch
+            session.sendCommand(trimmed)
+        }
     }
 
     fun sendCtrlC() {
-        shellSession?.sendCtrlC()
-        _state.update { it.copy(terminalLines = (it.terminalLines + "^C").takeLast(600)) }
+        val session = shellSession
+        if (session == null || !session.isAlive) {
+            _state.update {
+                it.copy(terminalLines = (it.terminalLines + "[终端未连接]").takeLast(MAX_TERMINAL_LINES))
+            }
+            return
+        }
+        val isLocal = DeviceManager.activeBackend.value.id == "local"
+        session.sendCtrlC()
+        if (!isLocal) {
+            _state.update { it.copy(terminalLines = (it.terminalLines + "^C").takeLast(MAX_TERMINAL_LINES)) }
+        }
     }
 
     fun reconnectTerminal() {
-        shellCollectJob?.cancel()
-        shellSession?.close()
-        shellSession = null
-        _state.update { it.copy(terminalConnected = false) }
-        ensureTerminalConnected()
+        viewModelScope.launch(Dispatchers.IO) {
+            resetTerminalSession()
+            ensureTerminalConnectedLocked()
+        }
     }
 
     fun clearTerminal() {
@@ -692,35 +802,72 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun loadApps(includeSystem: Boolean = true) {
-        viewModelScope.launch(Dispatchers.IO) {
+        loadAppsJob?.cancel()
+        loadAppsJob = viewModelScope.launch(Dispatchers.IO) {
             _state.update { it.copy(appsLoading = true) }
             val backend = DeviceManager.activeBackend.value
-            val rawList = runCatching {
-                backend.privilegedOps().listApps(includeSystem = includeSystem)
-            }.getOrElse {
-                _state.update { st -> st.copy(statusBanner = "加载应用失败: ${it.message}") }
-                emptyList()
+            val targetBackendId = backend.id
+            try {
+                val rawList = backend.privilegedOps()
+                    .listApps(includeSystem = includeSystem)
+                    .distinctBy { it.packageName }
+                val finalList = if (targetBackendId == "local") {
+                    enrichLocalApps(getApplication(), rawList)
+                } else {
+                    rawList
+                }
+                if (DeviceManager.activeBackend.value.id == targetBackendId) {
+                    _state.update { it.copy(apps = finalList, appsLoading = false) }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
+                if (DeviceManager.activeBackend.value.id == targetBackendId) {
+                    _state.update { st ->
+                        st.copy(
+                            apps = emptyList(),
+                            appsLoading = false,
+                            statusBanner = "加载应用失败: ${e.message}"
+                        )
+                    }
+                }
             }
-            val finalList = if (backend.id == "local") {
-                enrichLocalApps(getApplication(), rawList)
-            } else {
-                rawList
-            }
-            _state.update { it.copy(apps = finalList, appsLoading = false) }
         }
     }
 
     fun openAppDetail(packageName: String) {
-        viewModelScope.launch(Dispatchers.IO) {
+        appDetailJob?.cancel()
+        appDetailJob = viewModelScope.launch(Dispatchers.IO) {
             _state.update { it.copy(appDetailLoading = true) }
             val backend = DeviceManager.activeBackend.value
-            val rawDetail = runCatching { backend.privilegedOps().getAppDetail(packageName) }.getOrNull()
-            val detail = if (rawDetail != null && backend.id == "local") {
-                rawDetail.copy(summary = enrichLocalAppSummary(getApplication(), rawDetail.summary))
-            } else {
-                rawDetail
+            val targetBackendId = backend.id
+            try {
+                val rawDetail = backend.privilegedOps().getAppDetail(packageName)
+                val deduped = rawDetail?.copy(
+                    components = rawDetail.components.distinctBy { "${it.kind}:${it.name}" },
+                    appOps = rawDetail.appOps.distinctBy { it.opName }
+                )
+                val detail = if (deduped != null && targetBackendId == "local") {
+                    deduped.copy(summary = enrichLocalAppSummary(getApplication(), deduped.summary))
+                } else {
+                    deduped
+                }
+                if (DeviceManager.activeBackend.value.id == targetBackendId) {
+                    _state.update { it.copy(selectedAppDetail = detail, appDetailLoading = false) }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
+                if (DeviceManager.activeBackend.value.id == targetBackendId) {
+                    _state.update {
+                        it.copy(
+                            selectedAppDetail = null,
+                            appDetailLoading = false,
+                            statusBanner = "读取应用详情失败: ${e.message}"
+                        )
+                    }
+                }
             }
-            _state.update { it.copy(selectedAppDetail = detail, appDetailLoading = false) }
         }
     }
 
@@ -816,12 +963,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun installApkFromUri(context: Context, uri: Uri, displayName: String) {
+    fun installApkFromUri(uri: Uri, providedDisplayName: String? = null) {
+        val appCtx = getApplication<Application>()
         viewModelScope.launch(Dispatchers.IO) {
+            val displayName = providedDisplayName ?: runCatching {
+                var resolved = "package.apk"
+                appCtx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0 && c.moveToFirst()) resolved = c.getString(idx) ?: resolved
+                }
+                resolved
+            }.getOrDefault("package.apk")
             _state.update { it.copy(busyMessage = "正在准备安装包 $displayName…") }
             val backend: DeviceBackend = DeviceManager.activeBackend.value
             val stagedPaths = mutableListOf<String>()
-            val workDir = File(context.cacheDir, "apk_stage_${System.currentTimeMillis()}").apply { mkdirs() }
+            val workDir = File(appCtx.cacheDir, "apk_stage_${System.currentTimeMillis()}").apply { mkdirs() }
             try {
                 val isBundle = displayName.endsWith(".apks", true) ||
                     displayName.endsWith(".xapk", true) ||
@@ -829,12 +985,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     displayName.endsWith(".zip", true)
                 val localApks = mutableListOf<File>()
                 if (isBundle) {
-                    context.contentResolver.openInputStream(uri)?.use { input ->
+                    appCtx.contentResolver.openInputStream(uri)?.use { input ->
                         ZipInputStream(input).use { zis ->
+                            var entryIdx = 0
                             while (true) {
                                 val entry = zis.nextEntry ?: break
                                 if (!entry.isDirectory && entry.name.endsWith(".apk", true)) {
-                                    val outFile = File(workDir, File(entry.name).name)
+                                    val baseName = File(entry.name).name.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                                    val outFile = File(workDir, "${entryIdx++}_$baseName")
                                     outFile.outputStream().use { out -> zis.copyTo(out) }
                                     localApks += outFile
                                 }
@@ -843,7 +1001,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     }
                 } else {
                     val outFile = File(workDir, "base.apk")
-                    context.contentResolver.openInputStream(uri)?.use { input ->
+                    appCtx.contentResolver.openInputStream(uri)?.use { input ->
                         outFile.outputStream().use { out -> input.copyTo(out) }
                     }
                     localApks += outFile
@@ -870,13 +1028,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
                 if (res.success) loadApps()
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Throwable) {
                 _state.update { it.copy(busyMessage = null, statusBanner = "安装异常: ${e.message}") }
             } finally {
-                if (stagedPaths.isNotEmpty()) {
-                    backend.exec("rm -f ${stagedPaths.joinToString(" ") { ShellFallbackPrivilegedOps.shellQuote(it) }}")
+                withContext(NonCancellable) {
+                    if (stagedPaths.isNotEmpty() && backend.isConnected) {
+                        runCatching {
+                            backend.exec("rm -f ${stagedPaths.joinToString(" ") { ShellFallbackPrivilegedOps.shellQuote(it) }}")
+                        }
+                    }
+                    runCatching { workDir.deleteRecursively() }
                 }
-                workDir.deleteRecursively()
             }
         }
     }
@@ -884,14 +1048,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     override fun onCleared() {
         stopLanDiscovery()
+        loadAppsJob?.cancel()
+        appDetailJob?.cancel()
         shellCollectJob?.cancel()
-        shellSession?.close()
+        val oldSession = shellSession
+        shellSession = null
         Shizuku.removeBinderReceivedListener(binderListener)
         Shizuku.removeBinderDeadListener(binderDeadListener)
+        CoroutineScope(Dispatchers.IO).launch {
+            runCatching { oldSession?.close() }
+            runCatching { DeviceManager.disconnectAll() }
+        }
         super.onCleared()
     }
 
     companion object {
         const val PERMISSION_GET_INSTALLED_APPS = "com.android.permission.GET_INSTALLED_APPS"
+        private const val MAX_TERMINAL_LINES = 600
+        private const val MAX_TERMINAL_LINE_CHARS = 4096
     }
 }

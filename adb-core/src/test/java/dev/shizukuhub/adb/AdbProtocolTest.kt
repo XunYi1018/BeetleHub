@@ -1,16 +1,72 @@
 package dev.shizukuhub.adb
 
+import moe.shizuku.manager.adb.AdbException
+import moe.shizuku.manager.adb.AdbKey
 import moe.shizuku.manager.adb.AdbMessage
 import moe.shizuku.manager.adb.AdbProtocol
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.DataInputStream
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class AdbProtocolTest {
+
+    private class FakeAdbTransport(
+        private val autoCloseOnEmpty: Boolean = false
+    ) : AdbTransport {
+        override val label: String = "fake"
+        private val openFlag = AtomicBoolean(false)
+        override val isOpen: Boolean get() = openFlag.get()
+
+        val incoming = LinkedBlockingQueue<AdbMessage>()
+        val outgoing = CopyOnWriteArrayList<AdbMessage>()
+        val readTimeouts = CopyOnWriteArrayList<Int>()
+        @Volatile var failNextWrite: Boolean = false
+
+        override fun open() {
+            openFlag.set(true)
+        }
+
+        override fun setReadTimeout(timeoutMs: Int) {
+            readTimeouts.add(timeoutMs)
+        }
+
+        override fun readMessage(): AdbMessage {
+            if (!openFlag.get()) throw AdbException("closed")
+            val next = incoming.poll(5, TimeUnit.SECONDS)
+                ?: throw AdbException(if (autoCloseOnEmpty) "EOF" else "read timeout")
+            return next
+        }
+
+        override fun writeMessage(message: AdbMessage) {
+            if (failNextWrite) {
+                failNextWrite = false
+                throw AdbException("simulated write failure")
+            }
+            outgoing.add(message)
+        }
+
+        override fun close() {
+            openFlag.set(false)
+        }
+    }
+
+    private fun allocateDummyAdbKey(): AdbKey {
+        val unsafeClass = Class.forName("sun.misc.Unsafe")
+        val theUnsafeField = unsafeClass.getDeclaredField("theUnsafe").apply { isAccessible = true }
+        val unsafe = theUnsafeField.get(null)
+        val allocateInstance = unsafeClass.getMethod("allocateInstance", Class::class.java)
+        return allocateInstance.invoke(unsafe, AdbKey::class.java) as AdbKey
+    }
 
     @Test
     fun roundTrip_openMessage_withNullTerminatedString() {
@@ -62,5 +118,98 @@ class AdbProtocolTest {
         val decoded = AdbMessage.fromByteArray(original.toByteArray())
         assertEquals(AdbProtocol.A_OPEN, decoded.command)
         assertEquals("tcpip:5555\u0000", decoded.data?.toString(Charsets.UTF_8))
+    }
+
+    @Test
+    fun connection_appliesHandshakeTimeoutAndRestoresZero() {
+        val transport = FakeAdbTransport()
+        transport.incoming.offer(
+            AdbMessage(AdbProtocol.A_CNXN, AdbProtocol.A_VERSION, 65536, "device::ro.product.name=test")
+        )
+        AdbConnection(transport, allocateDummyAdbKey()).use { conn ->
+            conn.connect(timeoutMs = 3_500L)
+            assertTrue(conn.isConnected)
+            assertEquals("device::ro.product.name=test", conn.peerBanner)
+            assertEquals(65536, conn.maxDataPayload)
+            assertEquals(listOf(3_500, 0), transport.readTimeouts)
+        }
+    }
+
+    @Test
+    fun connection_closesTransportWhenHandshakeFails() {
+        val transport = FakeAdbTransport()
+        transport.incoming.offer(AdbMessage(AdbProtocol.A_CLSE, 0, 0, null as ByteArray?))
+        val conn = AdbConnection(transport, allocateDummyAdbKey())
+        try {
+            conn.connect(timeoutMs = 2_000L)
+            fail("Expected AdbException on handshake failure")
+        } catch (_: AdbException) {
+            assertFalse(transport.isOpen)
+            assertFalse(conn.isConnected)
+        }
+    }
+
+    @Test
+    fun connection_repliesCloseOnLateOkayForUnknownStream() {
+        val transport = FakeAdbTransport()
+        transport.incoming.offer(
+            AdbMessage(AdbProtocol.A_CNXN, AdbProtocol.A_VERSION, 65536, "device::ok")
+        )
+        AdbConnection(transport, allocateDummyAdbKey()).use { conn ->
+            conn.connect(timeoutMs = 2_000L)
+            // 模拟 openStream 超时已移除后迟到的 A_OKAY
+            transport.incoming.offer(AdbMessage(AdbProtocol.A_OKAY, 99, 777, null as ByteArray?))
+            val deadline = System.currentTimeMillis() + 2_000L
+            while (System.currentTimeMillis() < deadline) {
+                if (transport.outgoing.any { it.command == AdbProtocol.A_CLSE && it.arg0 == 777 && it.arg1 == 99 }) {
+                    return
+                }
+                Thread.sleep(10)
+            }
+            fail("Expected A_CLSE reply for late A_OKAY, outgoing=${transport.outgoing.map { it.toStringShort() }}")
+        }
+    }
+
+    @Test
+    fun connection_execCommandAndWriteFailureDoesNotWedgeLatch() {
+        val transport = FakeAdbTransport()
+        val openedStreamCount = AtomicInteger(0)
+        transport.incoming.offer(
+            AdbMessage(AdbProtocol.A_CNXN, AdbProtocol.A_VERSION, 65536, "device::ok")
+        )
+        AdbConnection(transport, allocateDummyAdbKey()).use { conn ->
+            conn.connect(timeoutMs = 2_000L)
+            val openThread = Thread {
+                val stream = conn.openStream("shell:test", timeoutMs = 2_000L)
+                openedStreamCount.incrementAndGet()
+                // 第一次写入抛异常，不应把 writeReadyLatch 永久卡死在 false
+                transport.failNextWrite = true
+                try {
+                    stream.writeString("fail-once\n")
+                    fail("Expected write failure")
+                } catch (_: AdbException) {
+                }
+                val start = System.currentTimeMillis()
+                stream.writeString("retry-ok\n")
+                val elapsed = System.currentTimeMillis() - start
+                assertTrue("Expected immediate retry without 5s wait, took ${elapsed}ms", elapsed < 2_000L)
+                stream.close()
+            }
+            openThread.start()
+            val deadline = System.currentTimeMillis() + 2_000L
+            var localId = -1
+            while (System.currentTimeMillis() < deadline && localId < 0) {
+                val openMsg = transport.outgoing.firstOrNull { it.command == AdbProtocol.A_OPEN }
+                if (openMsg != null) localId = openMsg.arg0 else Thread.sleep(10)
+            }
+            assertTrue(localId > 0)
+            transport.incoming.offer(AdbMessage(AdbProtocol.A_OKAY, 55, localId, null as ByteArray?))
+            openThread.join(3_000L)
+            assertFalse(openThread.isAlive)
+            assertEquals(1, openedStreamCount.get())
+            assertTrue(transport.outgoing.any {
+                it.command == AdbProtocol.A_WRTE && it.data?.toString(Charsets.UTF_8) == "retry-ok\n"
+            })
+        }
     }
 }

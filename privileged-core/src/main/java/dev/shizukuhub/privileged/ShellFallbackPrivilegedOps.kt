@@ -48,8 +48,7 @@ class ShellFallbackPrivilegedOps(
     override fun setComponentEnabled(packageName: String, componentName: String, enabled: Boolean, userId: Int): OpResult {
         val verb = if (enabled) "enable" else "disable"
         val out = exec("pm $verb --user $userId ${shellQuote("$packageName/$componentName")}")
-        val ok = !out.contains("Exception", ignoreCase = true) && !out.contains("Error", ignoreCase = true)
-        return OpResult(ok, out.trim())
+        return OpResult(isShellCommandSuccess(out), out.trim())
     }
 
     override fun setAppOpMode(packageName: String, uid: Int, opName: String, mode: AppOpMode): OpResult {
@@ -60,8 +59,9 @@ class ShellFallbackPrivilegedOps(
             AppOpMode.FOREGROUND -> "foreground"
             AppOpMode.DEFAULT -> "default"
         }
-        val out = exec("appops set ${shellQuote(packageName)} ${shellQuote(opName)} $modeWord")
-        return OpResult(!out.contains("Error", ignoreCase = true), out.trim())
+        val userFlag = if (uid >= 0) "--user ${uid / 100000} " else ""
+        val out = exec("appops set $userFlag${shellQuote(packageName)} ${shellQuote(opName)} $modeWord")
+        return OpResult(isShellCommandSuccess(out), out.trim())
     }
 
     override fun setAppEnabled(packageName: String, enabled: Boolean, userId: Int): OpResult {
@@ -71,24 +71,26 @@ class ShellFallbackPrivilegedOps(
             "pm disable-user --user $userId ${shellQuote(packageName)}"
         }
         val out = exec(cmd)
-        val ok = out.contains("new state", ignoreCase = true) || !out.contains("Error", ignoreCase = true)
+        val ok = isShellCommandSuccess(out) && (out.contains("new state", ignoreCase = true) || out.isNotBlank())
         return OpResult(ok, out.trim())
     }
 
     override fun uninstall(packageName: String, keepData: Boolean, userId: Int): OpResult {
         val keepFlag = if (keepData) "-k " else ""
         val out = exec("pm uninstall $keepFlag--user $userId ${shellQuote(packageName)}")
-        return OpResult(out.contains("Success", ignoreCase = true), out.trim())
+        val ok = isShellCommandSuccess(out) && out.contains("Success", ignoreCase = true)
+        return OpResult(ok, out.trim())
     }
 
     override fun forceStop(packageName: String, userId: Int): OpResult {
         val out = exec("am force-stop --user $userId ${shellQuote(packageName)}")
-        return OpResult(!out.contains("Error", ignoreCase = true), out.trim().ifEmpty { "已强停 $packageName" })
+        return OpResult(isShellCommandSuccess(out), out.trim().ifEmpty { "已强停 $packageName" })
     }
 
     override fun clearData(packageName: String, userId: Int): OpResult {
         val out = exec("pm clear --user $userId ${shellQuote(packageName)}")
-        return OpResult(out.contains("Success", ignoreCase = true), out.trim())
+        val ok = isShellCommandSuccess(out) && out.contains("Success", ignoreCase = true)
+        return OpResult(ok, out.trim())
     }
 
     override fun installApks(request: ApkInstallRequest): OpResult {
@@ -101,24 +103,41 @@ class ShellFallbackPrivilegedOps(
         }
         return if (request.paths.size == 1) {
             val out = exec("pm install $flags ${shellQuote(request.paths.first())}")
-            OpResult(out.contains("Success", ignoreCase = true), out.trim())
+            OpResult(isShellCommandSuccess(out) && out.contains("Success", ignoreCase = true), out.trim())
         } else {
             val createOut = exec("pm install-create $flags")
             val sessionId = Regex("\\[(\\d+)]").find(createOut)?.groupValues?.get(1)
                 ?: return OpResult(false, "install-create 失败: $createOut")
             request.paths.forEachIndexed { idx, path ->
                 val writeOut = exec("pm install-write $sessionId split_$idx.apk ${shellQuote(path)}")
-                if (!writeOut.contains("Success", ignoreCase = true)) {
+                if (!isShellCommandSuccess(writeOut) || !writeOut.contains("Success", ignoreCase = true)) {
                     exec("pm install-abandon $sessionId")
                     return OpResult(false, "写入分包失败 ($path): $writeOut")
                 }
             }
             val commitOut = exec("pm install-commit $sessionId")
-            OpResult(commitOut.contains("Success", ignoreCase = true), commitOut.trim())
+            val ok = isShellCommandSuccess(commitOut) && commitOut.contains("Success", ignoreCase = true)
+            if (!ok) {
+                exec("pm install-abandon $sessionId")
+            }
+            OpResult(ok, commitOut.trim())
         }
     }
 
     companion object {
+        private val ERROR_MARKERS = listOf(
+            "错误：",
+            "Failure",
+            "Unknown package",
+            "not found",
+            "SecurityException",
+            "Error",
+            "Exception"
+        )
+
+        fun isShellCommandSuccess(output: String): Boolean =
+            ERROR_MARKERS.none { marker -> output.contains(marker, ignoreCase = true) }
+
         fun shellQuote(value: String): String = "'${value.replace("'", "'\"'\"'")}'"
 
         internal fun parsePackageNames(raw: String): Set<String> =

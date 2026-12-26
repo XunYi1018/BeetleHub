@@ -36,6 +36,8 @@ import java.net.Socket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 private const val TAG = "AutoRevive"
 private const val LOCAL_TCPIP_PORT = 5555
@@ -55,7 +57,7 @@ data class RootStatus(
 object AutoReviveController {
 
     private val reviving = AtomicBoolean(false)
-    private var wifiCallbackRegistered = false
+    private val wifiCallbackRegistered = AtomicBoolean(false)
 
     fun hasWriteSecureSettings(context: Context): Boolean =
         context.checkSelfPermission(WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED
@@ -217,6 +219,66 @@ object AutoReviveController {
         }
     }
 
+    /**
+     * 关闭网络调试 tcpip:5555（优先 Root，其次本机 ADB `usb:`，最后尝试 Shizuku shell）。
+     * 注意：`adbd tcpip:5555` 实际监听 `0.0.0.0:5555`（全网卡可达），停用后仅保留 USB 调试模式。
+     */
+    fun disableTcpIp5555(context: Context): Pair<Boolean, String> {
+        // 1) 优先尝试 Root 直接将 service.adb.tcp.port 设为 -1 并重启 adbd
+        val rootOk = runCatching {
+            Shell.getCachedShell()?.let { if (!it.isRoot) it.close() }
+            if (Shell.getShell().isRoot) {
+                val r = Shell.cmd("setprop service.adb.tcp.port -1 && stop adbd && start adbd").exec()
+                r.isSuccess
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+        if (rootOk) {
+            HubPrefs.persistentTcpIpActivated = false
+            return true to "已通过 Root 关闭网络调试端口 (5555)"
+        }
+
+        // 2) 若 5555 在监听，经本机 ADB 发送原生 usb: 服务关闭 TCP 监听
+        if (isLocalTcpIp5555Listening()) {
+            val usbOk = runCatching {
+                val key = AdbKey(PreferenceAdbKeyStore(HubPrefs.prefs), "beetlehub")
+                AdbClient("127.0.0.1", LOCAL_TCPIP_PORT, key, connectTimeoutMs = 3_000, readTimeoutMs = 6_000).use { client ->
+                    client.connect()
+                    client.openService("usb:")
+                }
+                true
+            }.getOrDefault(false)
+            if (usbOk) {
+                HubPrefs.persistentTcpIpActivated = false
+                return true to "已关闭网络调试端口 (5555)，恢复 USB 模式"
+            }
+        }
+
+        // 3) 若具备 Shizuku 权限，尝试通过 Shizuku shell 执行 setprop 关闭（部分 ROM 需 root/adbd 权限）
+        if (Shizuku.pingBinder()) {
+            val shizukuOut = runCatching {
+                val proc = ShizukuShellHelper.newProcess(
+                    arrayOf("sh", "-c", "setprop service.adb.tcp.port -1"),
+                    null,
+                    null
+                )
+                proc.waitFor() == 0
+            }.getOrDefault(false)
+            if (shizukuOut && !isLocalTcpIp5555Listening()) {
+                HubPrefs.persistentTcpIpActivated = false
+                return true to "已关闭网络调试端口 (5555)"
+            }
+        }
+
+        return if (!isLocalTcpIp5555Listening()) {
+            HubPrefs.persistentTcpIpActivated = false
+            true to "当前 5555 端口未在监听"
+        } else {
+            false to "未能关闭 5555 端口（重启设备或连接电脑执行 adb usb 可关闭）"
+        }
+    }
+
     suspend fun reviveViaLocalTcpIp5555(
         context: Context,
         onLog: ((String) -> Unit)? = null
@@ -318,17 +380,17 @@ object AutoReviveController {
                 runCatching {
                     Settings.Global.putInt(cr, "adb_wifi_enabled", 1)
                     Settings.Global.putInt(cr, Settings.Global.ADB_ENABLED, 1)
-                    Settings.Global.putLong(cr, "adb_allowed_connection_time", 0L)
                 }
             }
 
             onLog("> 正在通过 mDNS 探测本机无线调试端口…")
             val latch = CountDownLatch(1)
-            var foundPort = -1
+            val handled = AtomicBoolean(false)
+            val foundPortRef = AtomicInteger(-1)
             val mdns = AdbMdns(context, AdbMdns.TLS_CONNECT, localOnly = true) { svc ->
                 val p = svc?.port ?: -1
-                if (p > 0) {
-                    foundPort = p
+                if (p > 0 && handled.compareAndSet(false, true)) {
+                    foundPortRef.set(p)
                     latch.countDown()
                 }
             }
@@ -336,6 +398,7 @@ object AutoReviveController {
             latch.await(8, TimeUnit.SECONDS)
             mdns.stop()
 
+            val foundPort = foundPortRef.get()
             if (foundPort <= 0) {
                 finalMsg = if (hasWss) {
                     "未发现无线调试端口：请确认已连接 Wi-Fi 且已完成一次无线调试配对"
@@ -449,27 +512,29 @@ object AutoReviveController {
         val prevWifiAdb = runCatching {
             Settings.Global.getInt(cr, "adb_wifi_enabled", 0)
         }.getOrDefault(0)
-        var started = false
-        var tcpIpEnabled = false
-        var lastMessage = if (hasWss) {
-            "未发现本机无线调试端口（请确保已连接 Wi-Fi 且已配对）"
-        } else {
-            "未发现本机无线调试端口（未授予 WRITE_SECURE_SETTINGS，请先手动开启无线调试）"
-        }
+        val startedRef = AtomicBoolean(false)
+        val tcpIpEnabledRef = AtomicBoolean(false)
+        val lastMessageRef = AtomicReference(
+            if (hasWss) {
+                "未发现本机无线调试端口（请确保已连接 Wi-Fi 且已配对）"
+            } else {
+                "未发现本机无线调试端口（未授予 WRITE_SECURE_SETTINGS，请先手动开启无线调试）"
+            }
+        )
 
         try {
             if (hasWss) {
                 runCatching {
                     Settings.Global.putInt(cr, "adb_wifi_enabled", 1)
                     Settings.Global.putInt(cr, Settings.Global.ADB_ENABLED, 1)
-                    Settings.Global.putLong(cr, "adb_allowed_connection_time", 0L)
                 }
             }
 
             val latch = CountDownLatch(1)
+            val handled = AtomicBoolean(false)
             val mdns = AdbMdns(context, AdbMdns.TLS_CONNECT, localOnly = true) { svc ->
                 val port = svc?.port ?: -1
-                if (port <= 0) return@AdbMdns
+                if (port <= 0 || !handled.compareAndSet(false, true)) return@AdbMdns
                 runCatching {
                     val keyStore = PreferenceAdbKeyStore(HubPrefs.prefs)
                     val key = AdbKey(keyStore, "beetlehub")
@@ -482,20 +547,23 @@ object AutoReviveController {
                         if (HubPrefs.autoEnableTcpIp5555) {
                             runCatching {
                                 client.enableTcpIp(LOCAL_TCPIP_PORT)
-                                tcpIpEnabled = true
+                                tcpIpEnabledRef.set(true)
                             }
                         }
                     }
                     HubPrefs.lastLaunchMethod = LaunchMethod.ADB
-                    started = true
-                    lastMessage = if (tcpIpEnabled) {
-                        "已拉起 Shizuku 并开启离线 5555（重启前断网可用）"
-                    } else {
-                        "已通过无线调试拉起 Shizuku（端口 $port）"
-                    }
+                    startedRef.set(true)
+                    lastMessageRef.set(
+                        if (tcpIpEnabledRef.get()) {
+                            "已拉起 Shizuku 并开启网络调试 5555（0.0.0.0:5555 局域网可达）"
+                        } else {
+                            "已通过无线调试拉起 Shizuku（端口 $port）"
+                        }
+                    )
                 }.onFailure { err ->
-                    lastMessage = "连接本机无线调试失败: ${err.message}"
-                    Log.w(TAG, lastMessage, err)
+                    val errMsg = "连接本机无线调试失败: ${err.message}"
+                    lastMessageRef.set(errMsg)
+                    Log.w(TAG, errMsg, err)
                 }
                 latch.countDown()
             }
@@ -503,7 +571,7 @@ object AutoReviveController {
             latch.await(timeoutSec, TimeUnit.SECONDS)
             mdns.stop()
 
-            if (started) {
+            if (startedRef.get()) {
                 repeat(15) {
                     if (Shizuku.pingBinder()) {
                         tryGrantWriteSecureSettingsViaShizuku(context)
@@ -511,27 +579,31 @@ object AutoReviveController {
                     }
                     delay(200)
                 }
-                if (tcpIpEnabled) {
+                if (tcpIpEnabledRef.get()) {
                     delay(800)
                     val (ok5555, _) = reviveViaLocalTcpIp5555(context)
                     if (ok5555) HubPrefs.persistentTcpIpActivated = true
                 }
             }
         } catch (e: Throwable) {
-            lastMessage = "无线启动异常: ${e.message}"
-            Log.e(TAG, lastMessage, e)
+            val errMsg = "无线启动异常: ${e.message}"
+            lastMessageRef.set(errMsg)
+            Log.e(TAG, errMsg, e)
         } finally {
             if (hasWss && HubPrefs.autoDisableWifiAdbAfterStart && prevWifiAdb == 0) {
                 runCatching { Settings.Global.putInt(cr, "adb_wifi_enabled", 0) }
             }
             reviving.set(false)
         }
-        started to lastMessage
+        startedRef.get() to lastMessageRef.get()
     }
 
     fun registerWifiAutoRevive(context: Context) {
-        if (wifiCallbackRegistered) return
-        val cm = context.getSystemService(ConnectivityManager::class.java) ?: return
+        if (!wifiCallbackRegistered.compareAndSet(false, true)) return
+        val cm = context.getSystemService(ConnectivityManager::class.java) ?: run {
+            wifiCallbackRegistered.set(false)
+            return
+        }
         val request = NetworkRequest.Builder()
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .build()
@@ -557,7 +629,8 @@ object AutoReviveController {
                     }
                 }
             })
-            wifiCallbackRegistered = true
+        }.onFailure {
+            wifiCallbackRegistered.set(false)
         }
     }
 

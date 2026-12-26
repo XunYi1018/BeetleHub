@@ -4,6 +4,8 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import moe.shizuku.manager.HubPrefs
 import moe.shizuku.manager.LaunchMethod
@@ -11,6 +13,8 @@ import moe.shizuku.manager.revive.AutoReviveController
 import rikka.shizuku.Shizuku
 
 class ShizukuTileService : TileService() {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onStartListening() {
         super.onStartListening()
@@ -28,7 +32,7 @@ class ShizukuTileService : TileService() {
         tile.subtitle = "激活中…"
         tile.updateTile()
 
-        CoroutineScope(Dispatchers.IO).launch {
+        scope.launch {
             // 优先离线 127.0.0.1:5555 -> 其次 Root -> 最后无线调试
             val (ok5555, _) = if (AutoReviveController.isLocalTcpIp5555Listening()) {
                 AutoReviveController.reviveViaLocalTcpIp5555(applicationContext)
@@ -58,5 +62,10 @@ class ShizukuTileService : TileService() {
             else -> "点击启动"
         }
         tile.updateTile()
+    }
+
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
     }
 }

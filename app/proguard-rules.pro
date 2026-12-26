@@ -9,6 +9,13 @@
 -keep class moe.shizuku.server.** { *; }
 -keep class moe.shizuku.api.** { *; }
 -keep class moe.shizuku.common.** { *; }
+-keep class moe.shizuku.starter.ServiceStarter {
+    public static void main(java.lang.String[]);
+}
+-keep class moe.shizuku.starter.util.** { *; }
+-keep class moe.shizuku.manager.shell.Shell {
+    public static void main(java.lang.String[], java.lang.String, android.os.IBinder, android.os.Handler);
+}
 -keep class rikka.hidden.** { *; }
 -keep class rikka.parcelablelist.** { *; }
 -keep class rikka.rish.** { *; }

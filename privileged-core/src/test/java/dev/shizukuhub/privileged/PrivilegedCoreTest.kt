@@ -64,4 +64,102 @@ class PrivilegedCoreTest {
         assertEquals(AppOpMode.IGNORE, ops[1].mode)
         assertEquals(AppOpMode.DENY, ops[2].mode)
     }
+
+    @Test
+    fun shellQuote_escapesSingleQuotesAndSpecialChars() {
+        assertEquals("'com.example.app'", ShellFallbackPrivilegedOps.shellQuote("com.example.app"))
+        assertEquals("'a'\"'\"'b; rm -rf /'", ShellFallbackPrivilegedOps.shellQuote("a'b; rm -rf /"))
+        assertEquals("''", ShellFallbackPrivilegedOps.shellQuote(""))
+    }
+
+    @Test
+    fun shellErrorDetection_catchesChineseAndEnglishFailures() {
+        val ops = ShellFallbackPrivilegedOps { cmd ->
+            when {
+                cmd.startsWith("pm disable-user") -> "SecurityException: denied"
+                cmd.startsWith("pm disable --user") -> "Component not found"
+                cmd.startsWith("pm enable") -> "Unknown package: com.missing"
+                cmd.startsWith("am force-stop") -> "错误：Shizuku 服务未启动"
+                cmd.startsWith("pm clear") -> "Failed"
+                cmd.startsWith("pm uninstall") -> "Failure [DELETE_FAILED_INTERNAL_ERROR]"
+                else -> "Error: boom"
+            }
+        }
+        assertFalse(ops.setAppEnabled("com.missing", enabled = true, userId = 0).success)
+        assertFalse(ops.forceStop("com.foo", userId = 0).success)
+        assertFalse(ops.clearData("com.foo", userId = 0).success)
+        assertFalse(ops.uninstall("com.foo", keepData = false, userId = 0).success)
+        assertFalse(ops.setComponentEnabled("com.foo", "com.foo.Bar", enabled = false, userId = 0).success)
+        assertFalse(ShellFallbackPrivilegedOps.isShellCommandSuccess("SecurityException: nope"))
+        assertFalse(ShellFallbackPrivilegedOps.isShellCommandSuccess("Package com.x not found"))
+        assertTrue(ShellFallbackPrivilegedOps.isShellCommandSuccess("Package com.foo new state: enabled"))
+    }
+
+    @Test
+    fun setAppOpMode_passesUserFromUidWhenValid() {
+        val commands = mutableListOf<String>()
+        val ops = ShellFallbackPrivilegedOps { cmd ->
+            commands += cmd
+            ""
+        }
+        val r1 = ops.setAppOpMode("com.example.work", uid = 1010123, opName = "CAMERA", mode = AppOpMode.IGNORE)
+        assertTrue(r1.success)
+        assertEquals("appops set --user 10 'com.example.work' 'CAMERA' ignore", commands.last())
+
+        val r2 = ops.setAppOpMode("com.example.unknown", uid = -1, opName = "CAMERA", mode = AppOpMode.ALLOW)
+        assertTrue(r2.success)
+        assertEquals("appops set 'com.example.unknown' 'CAMERA' allow", commands.last())
+    }
+
+    @Test
+    fun installApks_abandonsSessionOnWriteAndCommitFailure() {
+        val writeFailCmds = mutableListOf<String>()
+        val writeFailOps = ShellFallbackPrivilegedOps { cmd ->
+            writeFailCmds += cmd
+            when {
+                cmd.startsWith("pm install-create") -> "Success: created install session [12345]"
+                cmd.startsWith("pm install-write") -> "Failure [INSTALL_FAILED_INVALID_APK]"
+                else -> "Success"
+            }
+        }
+        val writeRes = writeFailOps.installApks(ApkInstallRequest(listOf("/data/local/tmp/a.apk", "/data/local/tmp/b.apk")))
+        assertFalse(writeRes.success)
+        assertTrue(writeFailCmds.contains("pm install-abandon 12345"))
+
+        val commitFailCmds = mutableListOf<String>()
+        val commitFailOps = ShellFallbackPrivilegedOps { cmd ->
+            commitFailCmds += cmd
+            when {
+                cmd.startsWith("pm install-create") -> "Success: created install session [67890]"
+                cmd.startsWith("pm install-write") -> "Success: streamed 100 bytes"
+                cmd.startsWith("pm install-commit") -> "Failure [INSTALL_FAILED_VERSION_DOWNGRADE]"
+                else -> "Success"
+            }
+        }
+        val commitRes = commitFailOps.installApks(ApkInstallRequest(listOf("/data/local/tmp/a.apk", "/data/local/tmp/b.apk")))
+        assertFalse(commitRes.success)
+        assertTrue(commitFailCmds.contains("pm install-abandon 67890"))
+    }
+
+    @Test
+    fun parseComponentsFromDump_extractsAndNormalizesEntries() {
+        val dump = """
+            Activity Resolver Table:
+              com.example.app/.MainActivity filter abc
+            Service Resolver Table:
+              com.example.app/com.example.app.SyncService filter def
+            Receiver Resolver Table:
+              com.example.app/.BootReceiver filter ghi
+            Registered ContentProviders:
+              com.example.app/com.example.app.DataProvider:
+            Packages:
+              com.example.app/.IgnoredAfterPackagesSection
+        """.trimIndent()
+        val components = ShellFallbackPrivilegedOps.parseComponentsFromDump("com.example.app", dump)
+        assertEquals(4, components.size)
+        assertTrue(components.any { it.kind == ComponentKind.ACTIVITY && it.name == "com.example.app.MainActivity" })
+        assertTrue(components.any { it.kind == ComponentKind.SERVICE && it.name == "com.example.app.SyncService" })
+        assertTrue(components.any { it.kind == ComponentKind.RECEIVER && it.name == "com.example.app.BootReceiver" })
+        assertTrue(components.any { it.kind == ComponentKind.PROVIDER && it.name == "com.example.app.DataProvider" })
+    }
 }

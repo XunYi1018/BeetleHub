@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.SharedPreferences
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import android.util.Log
@@ -22,9 +23,11 @@ import java.security.Key
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
 import java.security.KeyStore
+import java.security.MessageDigest
 import java.security.Principal
 import java.security.PrivateKey
 import java.security.SecureRandom
+import java.security.UnrecoverableKeyException
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.security.interfaces.RSAPrivateKey
@@ -39,6 +42,8 @@ import javax.crypto.KeyGenerator
 import javax.crypto.spec.GCMParameterSpec
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLEngine
+import javax.net.ssl.SSLPeerUnverifiedException
+import javax.net.ssl.SSLSocket
 import javax.net.ssl.X509ExtendedKeyManager
 import javax.net.ssl.X509ExtendedTrustManager
 
@@ -161,9 +166,20 @@ class AdbKey(private val adbKeyStore: AdbKeyStore, name: String) {
         if (ciphertext != null) {
             try {
                 val plaintext = decrypt(ciphertext, aad)
-                val keyFactory = KeyFactory.getInstance("RSA")
-                privateKey = keyFactory.generatePrivate(PKCS8EncodedKeySpec(plaintext)) as RSAPrivateKey
-            } catch (_: Exception) {
+                    ?: throw AdbKeyException(IllegalStateException("Stored ADB key ciphertext is corrupted or empty"))
+                try {
+                    val keyFactory = KeyFactory.getInstance("RSA")
+                    privateKey = keyFactory.generatePrivate(PKCS8EncodedKeySpec(plaintext)) as RSAPrivateKey
+                } finally {
+                    plaintext.fill(0)
+                }
+            } catch (e: KeyPermanentlyInvalidatedException) {
+                Log.w(TAG, "AndroidKeyStore encryption key permanently invalidated; regenerating ADB key", e)
+            } catch (e: UnrecoverableKeyException) {
+                Log.w(TAG, "AndroidKeyStore key unrecoverable; regenerating ADB key", e)
+            } catch (e: Exception) {
+                // 瞬时异常（如 Direct Boot 早期 Keystore 未就绪）严禁静默覆盖已有私钥，避免所有已配对设备永久失联
+                throw AdbKeyException(e)
             }
         }
         if (privateKey == null) {
@@ -172,15 +188,54 @@ class AdbKey(private val adbKeyStore: AdbKeyStore, name: String) {
             val keyPair = keyPairGenerator.generateKeyPair()
             privateKey = keyPair.private as RSAPrivateKey
 
-            ciphertext = encrypt(privateKey.encoded, aad)
-            if (ciphertext != null) {
-                adbKeyStore.put(ciphertext)
+            val encoded = privateKey.encoded
+            try {
+                ciphertext = encrypt(encoded, aad)
+                if (ciphertext != null) {
+                    adbKeyStore.put(ciphertext)
+                }
+            } finally {
+                encoded?.fill(0)
             }
         }
         return privateKey
     }
 
+    /**
+     * 对远端 ADB TLS（A_STLS）会话执行 TOFU（Trust On First Use）SHA-256 证书指纹 Pinning。
+     * - 非回环地址：首次连接固定证书指纹，后续指纹变更抛出 [SSLPeerUnverifiedException] 阻止 MITM；
+     * - 本机回环（127.0.0.1 / ::1 / localhost）：兼容系统重新配对或动态端口切换，更新指纹并放行。
+     */
+    @Throws(SSLPeerUnverifiedException::class)
+    fun verifyOrPinPeerCertificate(sslSocket: SSLSocket, host: String, port: Int) {
+        val cert = sslSocket.session?.peerCertificates?.firstOrNull() as? X509Certificate
+            ?: throw SSLPeerUnverifiedException("Peer did not present an X.509 certificate for $host:$port")
+        val fingerprint = MessageDigest.getInstance("SHA-256")
+            .digest(cert.encoded)
+            .joinToString("") { "%02x".format(Locale.ROOT, it) }
+
+        val normalizedHost = host.trim().lowercase(Locale.ROOT)
+        val isLoopback = normalizedHost == "127.0.0.1" || normalizedHost == "::1" || normalizedHost == "localhost"
+        val existing = adbKeyStore.getTrustedCertFingerprint(normalizedHost, port)
+        if (existing == null) {
+            adbKeyStore.saveTrustedCertFingerprint(normalizedHost, port, fingerprint)
+            return
+        }
+        if (!existing.equals(fingerprint, ignoreCase = true)) {
+            if (isLoopback) {
+                Log.w(TAG, "Loopback ADB TLS cert rotated on $normalizedHost:$port; updating pinned fingerprint")
+                adbKeyStore.saveTrustedCertFingerprint(normalizedHost, port, fingerprint)
+            } else {
+                throw SSLPeerUnverifiedException(
+                    "ADB TLS certificate fingerprint mismatch for $normalizedHost:$port " +
+                        "(expected=$existing, actual=$fingerprint)"
+                )
+            }
+        }
+    }
+
     fun sign(data: ByteArray?): ByteArray {
+        require(data != null && data.size == 20) { "Invalid ADB_AUTH_TOKEN length: ${data?.size}" }
         val cipher = Cipher.getInstance("RSA/ECB/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, privateKey)
         cipher.update(PADDING)
@@ -237,10 +292,13 @@ class AdbKey(private val adbKeyStore: AdbKeyStore, name: String) {
 interface AdbKeyStore {
     fun put(bytes: ByteArray)
     fun get(): ByteArray?
+    fun getTrustedCertFingerprint(host: String, port: Int): String? = null
+    fun saveTrustedCertFingerprint(host: String, port: Int, sha256Hex: String) {}
 }
 
 class PreferenceAdbKeyStore(private val preference: SharedPreferences) : AdbKeyStore {
     private val preferenceKey = "adbkey"
+    private val certPinPrefix = "trusted_adb_cert_"
 
     override fun put(bytes: ByteArray) {
         preference.edit { putString(preferenceKey, String(Base64.encode(bytes, Base64.NO_WRAP))) }
@@ -250,6 +308,16 @@ class PreferenceAdbKeyStore(private val preference: SharedPreferences) : AdbKeyS
         if (!preference.contains(preferenceKey)) return null
         return Base64.decode(preference.getString(preferenceKey, null), Base64.NO_WRAP)
     }
+
+    override fun getTrustedCertFingerprint(host: String, port: Int): String? =
+        preference.getString(pinKey(host, port), null)
+
+    override fun saveTrustedCertFingerprint(host: String, port: Int, sha256Hex: String) {
+        preference.edit { putString(pinKey(host, port), sha256Hex.lowercase(Locale.ROOT)) }
+    }
+
+    private fun pinKey(host: String, port: Int): String =
+        "$certPinPrefix${host.trim().lowercase(Locale.ROOT)}:$port"
 }
 
 const val ANDROID_PUBKEY_MODULUS_SIZE = 2048 / 8

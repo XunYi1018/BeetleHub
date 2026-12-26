@@ -31,15 +31,18 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
@@ -67,6 +70,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,6 +79,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -107,7 +112,9 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.auto(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
         )
         super.onCreate(savedInstanceState)
-        handleShortcutIntent(intent)
+        if (savedInstanceState == null) {
+            handleShortcutIntent(intent)
+        }
         setContent {
             val state by vm.state.collectAsState()
             val isDark = resolveIsDark(state.themeMode)
@@ -151,8 +158,9 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun BeetleHubApp(vm: MainViewModel) {
     val state by vm.state.collectAsState()
-    var tabIndex by remember { mutableIntStateOf(0) }
+    var tabIndex by rememberSaveable { mutableIntStateOf(0) }
     val snackbarHostState = remember { SnackbarHostState() }
+    val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
 
     LaunchedEffect(state.statusBanner) {
         val msg = state.statusBanner
@@ -211,8 +219,7 @@ private fun BeetleHubApp(vm: MainViewModel) {
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier
                             .padding(start = 12.dp, top = 12.dp, bottom = 12.dp)
-                            .windowInsetsPadding(WindowInsets.statusBars)
-                            .windowInsetsPadding(WindowInsets.navigationBars)
+                            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start))
                             .width(74.dp)
                             .fillMaxHeight()
                             .liquidGlass(
@@ -320,7 +327,8 @@ private fun BeetleHubApp(vm: MainViewModel) {
                         mainContent(
                             Modifier
                                 .fillMaxSize()
-                                .padding(top = padding.calculateTopPadding()),
+                                .padding(top = padding.calculateTopPadding())
+                                .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.End)),
                             padding.calculateBottomPadding()
                         )
                     }
@@ -364,18 +372,21 @@ private fun BeetleHubApp(vm: MainViewModel) {
                         )
                     },
                     bottomBar = {
-                        FloatingGlassDock(
-                            titles = titles,
-                            icons = icons,
-                            selectedIndex = tabIndex,
-                            onSelect = { tabIndex = it }
-                        )
+                        if (!imeVisible) {
+                            FloatingGlassDock(
+                                titles = titles,
+                                icons = icons,
+                                selectedIndex = tabIndex,
+                                onSelect = { tabIndex = it }
+                            )
+                        }
                     }
                 ) { padding ->
                     mainContent(
                         Modifier
                             .fillMaxSize()
-                            .padding(top = padding.calculateTopPadding()),
+                            .padding(top = padding.calculateTopPadding())
+                            .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.Horizontal)),
                         padding.calculateBottomPadding()
                     )
                 }
@@ -432,7 +443,7 @@ private fun GlassTopBar(
                     1f to Color.Transparent
                 )
             )
-            .windowInsetsPadding(WindowInsets.statusBars)
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
             .padding(horizontal = 14.dp, vertical = 6.dp)
     ) {
         Row(
@@ -515,7 +526,7 @@ private fun FloatingGlassDock(
                     1f to CalTokens.Canvas.copy(alpha = 0.95f)
                 )
             )
-            .windowInsetsPadding(WindowInsets.navigationBars)
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
             .padding(horizontal = 18.dp, vertical = 10.dp)
     ) {
         BoxWithConstraints(

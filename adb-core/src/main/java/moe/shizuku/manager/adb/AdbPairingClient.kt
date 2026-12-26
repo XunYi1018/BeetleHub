@@ -7,9 +7,11 @@ import com.android.org.conscrypt.Conscrypt
 import java.io.Closeable
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLSocket
 
 private const val TAG = "AdbPairClient"
@@ -128,12 +130,14 @@ class AdbPairingClient(
         Stopped
     }
 
-    private lateinit var socket: Socket
-    private lateinit var inputStream: DataInputStream
-    private lateinit var outputStream: DataOutputStream
+    private var socket: Socket? = null
+    private var sslSocket: SSLSocket? = null
+    private var inputStream: DataInputStream? = null
+    private var outputStream: DataOutputStream? = null
 
     private val peerInfo: PeerInfo = PeerInfo(PeerInfo.Type.ADB_RSA_PUB_KEY.value, key.adbPublicKey)
-    private lateinit var pairingContext: PairingContext
+    private var pairingContext: PairingContext? = null
+    private val closed = AtomicBoolean(false)
     private var state: State = State.Ready
 
     fun start(): Boolean {
@@ -153,25 +157,36 @@ class AdbPairingClient(
     }
 
     private fun setupTlsConnection() {
-        socket = Socket(host, port)
-        socket.tcpNoDelay = true
+        val sock = Socket().apply {
+            tcpNoDelay = true
+            connect(InetSocketAddress(host, port), 8_000)
+            soTimeout = 10_000
+        }
+        socket = sock
 
-        val sslSocket = key.sslContext.socketFactory.createSocket(socket, host, port, true) as SSLSocket
-        sslSocket.startHandshake()
+        val ssl = key.sslContext.socketFactory.createSocket(sock, host, port, true) as SSLSocket
+        ssl.soTimeout = 10_000
+        sslSocket = ssl
+        ssl.startHandshake()
         Log.d(TAG, "TLS handshake succeeded for pairing")
 
-        inputStream = DataInputStream(sslSocket.inputStream)
-        outputStream = DataOutputStream(sslSocket.outputStream)
+        inputStream = DataInputStream(ssl.inputStream)
+        outputStream = DataOutputStream(ssl.outputStream)
 
         val pairCodeBytes = pairCode.toByteArray()
-        val keyMaterial = Conscrypt.exportKeyingMaterial(sslSocket, kExportedKeyLabel, null, kExportedKeySize)
+        val keyMaterial = Conscrypt.exportKeyingMaterial(ssl, kExportedKeyLabel, null, kExportedKeySize)
         val passwordBytes = ByteArray(pairCodeBytes.size + keyMaterial.size)
         pairCodeBytes.copyInto(passwordBytes)
         keyMaterial.copyInto(passwordBytes, pairCodeBytes.size)
-
-        val ctx = PairingContext.create(passwordBytes)
-        checkNotNull(ctx) { "Unable to create PairingContext." }
-        this.pairingContext = ctx
+        try {
+            val ctx = PairingContext.create(passwordBytes)
+            checkNotNull(ctx) { "Unable to create PairingContext." }
+            this.pairingContext = ctx
+        } finally {
+            pairCodeBytes.fill(0)
+            keyMaterial.fill(0)
+            passwordBytes.fill(0)
+        }
     }
 
     private fun createHeader(type: PairingPacketHeader.Type, payloadSize: Int) =
@@ -179,34 +194,37 @@ class AdbPairingClient(
 
     private fun readHeader(): PairingPacketHeader? {
         val bytes = ByteArray(kPairingPacketHeaderSize)
-        inputStream.readFully(bytes)
+        (inputStream ?: error("Input stream not initialized")).readFully(bytes)
         return PairingPacketHeader.readFrom(ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN))
     }
 
     private fun writeHeader(header: PairingPacketHeader, payload: ByteArray) {
+        val out = outputStream ?: error("Output stream not initialized")
         val buffer = ByteBuffer.allocate(kPairingPacketHeaderSize).order(ByteOrder.BIG_ENDIAN)
         header.writeTo(buffer)
-        outputStream.write(buffer.array())
-        outputStream.write(payload)
-        outputStream.flush()
+        out.write(buffer.array())
+        out.write(payload)
+        out.flush()
     }
 
     private fun doExchangeMsgs(): Boolean {
-        val msg = pairingContext.msg
+        val ctx = pairingContext ?: return false
+        val msg = ctx.msg
         writeHeader(createHeader(PairingPacketHeader.Type.SPAKE2_MSG, msg.size), msg)
 
         val theirHeader = readHeader() ?: return false
         if (theirHeader.type != PairingPacketHeader.Type.SPAKE2_MSG.value) return false
 
         val theirMessage = ByteArray(theirHeader.payload)
-        inputStream.readFully(theirMessage)
-        return pairingContext.initCipher(theirMessage)
+        (inputStream ?: return false).readFully(theirMessage)
+        return ctx.initCipher(theirMessage)
     }
 
     private fun doExchangePeerInfo(): Boolean {
+        val ctx = pairingContext ?: return false
         val buf = ByteBuffer.allocate(kMaxPeerInfoSize).order(ByteOrder.BIG_ENDIAN)
         peerInfo.writeTo(buf)
-        val outbuf = pairingContext.encrypt(buf.array()) ?: return false
+        val outbuf = ctx.encrypt(buf.array()) ?: return false
 
         writeHeader(createHeader(PairingPacketHeader.Type.PEER_INFO, outbuf.size), outbuf)
 
@@ -214,9 +232,9 @@ class AdbPairingClient(
         if (theirHeader.type != PairingPacketHeader.Type.PEER_INFO.value) return false
 
         val theirMessage = ByteArray(theirHeader.payload)
-        inputStream.readFully(theirMessage)
+        (inputStream ?: return false).readFully(theirMessage)
 
-        val decrypted = pairingContext.decrypt(theirMessage) ?: throw AdbInvalidPairingCodeException()
+        val decrypted = ctx.decrypt(theirMessage) ?: throw AdbInvalidPairingCodeException()
         if (decrypted.size != kMaxPeerInfoSize) {
             Log.e(TAG, "Got size=${decrypted.size}, expected=$kMaxPeerInfoSize")
             return false
@@ -226,20 +244,23 @@ class AdbPairingClient(
     }
 
     override fun close() {
-        runCatching { inputStream.close() }
-        runCatching { outputStream.close() }
-        runCatching { socket.close() }
-        if (state != State.Ready && ::pairingContext.isInitialized) {
-            pairingContext.destroy()
-        }
+        if (!closed.compareAndSet(false, true)) return
+        runCatching { inputStream?.close() }
+        runCatching { outputStream?.close() }
+        runCatching { sslSocket?.close() }
+        runCatching { socket?.close() }
+        inputStream = null
+        outputStream = null
+        sslSocket = null
+        socket = null
+        val ctx = pairingContext
+        pairingContext = null
+        ctx?.destroy()
     }
 
     companion object {
         init {
             System.loadLibrary("adb")
         }
-
-        @JvmStatic
-        external fun available(): Boolean
     }
 }

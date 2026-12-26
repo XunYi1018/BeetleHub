@@ -13,7 +13,9 @@ import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 data class DiscoveredAdbService(
     val serviceName: String,
@@ -50,41 +52,55 @@ class AdbMdns(
     @Volatile
     private var currentServiceName: String? = null
 
+    private val lock = Any()
     private val listener = DiscoveryListener(this)
     private val nsdManager: NsdManager = context.getSystemService(NsdManager::class.java)
     private val infoCallbacks = ConcurrentHashMap<String, NsdManager.ServiceInfoCallback>()
 
     fun start() {
-        if (running) return
-        running = true
-        if (!registered) {
-            runCatching {
-                nsdManager.discoverServices(serviceType, NsdManager.PROTOCOL_DNS_SD, listener)
-            }.onFailure {
-                Log.w(TAG, "discoverServices failed: ${it.message}")
-                running = false
+        synchronized(lock) {
+            if (running) return
+            running = true
+            if (!registered) {
+                runCatching {
+                    nsdManager.discoverServices(serviceType, NsdManager.PROTOCOL_DNS_SD, listener)
+                }.onFailure {
+                    Log.w(TAG, "discoverServices failed: ${it.message}")
+                    running = false
+                    registered = false
+                }
             }
         }
     }
 
     fun stop() {
-        if (!running) return
-        running = false
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            val callbacks = infoCallbacks.values.toList()
-            infoCallbacks.clear()
-            callbacks.forEach { cb ->
-                runCatching { nsdManager.unregisterServiceInfoCallback(cb) }
+        synchronized(lock) {
+            if (!running) return
+            running = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val callbacks = infoCallbacks.values.toList()
+                infoCallbacks.clear()
+                callbacks.forEach { cb ->
+                    runCatching { nsdManager.unregisterServiceInfoCallback(cb) }
+                }
             }
-        }
-        if (registered) {
-            runCatching { nsdManager.stopServiceDiscovery(listener) }
+            if (registered) {
+                runCatching { nsdManager.stopServiceDiscovery(listener) }
+                registered = false
+            }
         }
         // 绝不 shutdownNow() 共享线程池：NsdManager.unregisterServiceInfoCallback 会在 ConnectivityThread 异步回传，终止线程池必然抛 RejectedExecutionException 闪退
     }
 
     private fun onDiscoveryStart() {
         registered = true
+    }
+
+    private fun onDiscoveryStartFailed() {
+        synchronized(lock) {
+            registered = false
+            running = false
+        }
     }
 
     private fun onDiscoveryStop() {
@@ -235,6 +251,7 @@ class AdbMdns(
 
         override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
             Log.w(TAG, "onStartDiscoveryFailed: $serviceType, code=$errorCode")
+            adbMdns.onDiscoveryStartFailed()
         }
 
         override fun onDiscoveryStopped(serviceType: String) {
@@ -272,9 +289,15 @@ class AdbMdns(
         const val TLS_PAIRING = "_adb-tls-pairing._tcp"
         const val TAG = "AdbMdns"
 
-        private val sharedPool = Executors.newCachedThreadPool { r ->
-            Thread(r, "AdbMdns-worker").apply { isDaemon = true }
-        }
+        private val sharedPool = ThreadPoolExecutor(
+            0,
+            4,
+            30L,
+            TimeUnit.SECONDS,
+            LinkedBlockingQueue(64),
+            { r -> Thread(r, "AdbMdns-worker").apply { isDaemon = true } },
+            ThreadPoolExecutor.DiscardPolicy()
+        )
 
         private val safeExecutor = Executor { task ->
             runCatching { sharedPool.execute(task) }

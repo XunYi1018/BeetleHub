@@ -10,6 +10,7 @@ import rikka.shizuku.ShizukuProvider
 import rikka.shizuku.server.ktx.workerHandler
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 private const val TAG = "ShizukuManagerProvider"
 
@@ -41,25 +42,38 @@ class ShizukuManagerProvider : ShizukuProvider() {
             val binder = extras.getParcelable<BinderContainer>(EXTRA_BINDER)?.binder ?: return null
 
             val latch = CountDownLatch(1)
-            var reply: Bundle? = Bundle()
+            val replyRef = AtomicReference<Bundle?>(null)
 
             val listener = object : Shizuku.OnBinderReceivedListener {
                 override fun onBinderReceived() {
-                    try {
-                        Shizuku.attachUserService(binder, bundleOf(USER_SERVICE_ARG_TOKEN to token))
-                        reply?.putParcelable(EXTRA_BINDER, BinderContainer(Shizuku.getBinder()))
+                    val resultBundle = try {
+                        val shizukuBinder = Shizuku.getBinder()
+                        if (shizukuBinder == null) {
+                            null
+                        } else {
+                            Shizuku.attachUserService(binder, bundleOf(USER_SERVICE_ARG_TOKEN to token))
+                            Bundle().apply {
+                                putParcelable(EXTRA_BINDER, BinderContainer(shizukuBinder))
+                            }
+                        }
                     } catch (e: Throwable) {
                         Log.e(TAG, "attachUserService $token failed", e)
-                        reply = null
+                        null
                     }
+                    replyRef.set(resultBundle)
                     Shizuku.removeBinderReceivedListener(this)
                     latch.countDown()
                 }
             }
 
             Shizuku.addBinderReceivedListenerSticky(listener, workerHandler)
-            latch.await(5, TimeUnit.SECONDS)
-            reply
+            val completed = latch.await(5, TimeUnit.SECONDS)
+            if (!completed) {
+                Shizuku.removeBinderReceivedListener(listener)
+                Log.w(TAG, "sendUserService timed out waiting for Shizuku binder ($token)")
+                return null
+            }
+            replyRef.get()
         } catch (e: Throwable) {
             Log.e(TAG, "sendUserService failed", e)
             null

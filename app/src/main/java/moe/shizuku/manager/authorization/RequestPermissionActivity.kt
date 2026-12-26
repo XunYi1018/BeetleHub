@@ -36,12 +36,15 @@ class RequestPermissionActivity : ComponentActivity() {
 
     private var requestCode: Int = 0
     private var requestUid: Int = -1
+    private var requestPid: Int = -1
     private var requestPackageName: String = ""
+    private var resultDispatched: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestUid = intent.getIntExtra("uid", -1)
         val pid = intent.getIntExtra("pid", -1)
+        requestPid = pid
         requestCode = intent.getIntExtra("requestCode", 0)
 
         // ShizukuService 通过 "applicationInfo" Parcelable 传递调用方信息，兼容回退到 "packageName"
@@ -122,6 +125,8 @@ class RequestPermissionActivity : ComponentActivity() {
     }
 
     private fun reply(pid: Int, allowed: Boolean, oneTime: Boolean) {
+        if (resultDispatched) return
+        resultDispatched = true
         val data = Bundle().apply {
             putBoolean(REQUEST_PERMISSION_REPLY_ALLOWED, allowed)
             putBoolean(REQUEST_PERMISSION_REPLY_IS_ONETIME, oneTime)
@@ -131,5 +136,20 @@ class RequestPermissionActivity : ComponentActivity() {
         }
         setResult(if (allowed) RESULT_OK else RESULT_CANCELED)
         finish()
+    }
+
+    override fun onDestroy() {
+        // 若用户通过返回键/点击外部关闭弹窗而未选择按钮，主动回传拒绝以免调用方永久挂起
+        if (!resultDispatched && isFinishing && requestUid >= 0 && requestPackageName.isNotEmpty()) {
+            resultDispatched = true
+            val data = Bundle().apply {
+                putBoolean(REQUEST_PERMISSION_REPLY_ALLOWED, false)
+                putBoolean(REQUEST_PERMISSION_REPLY_IS_ONETIME, true)
+            }
+            runCatching {
+                Shizuku.dispatchPermissionConfirmationResult(requestUid, requestPid, requestCode, data)
+            }
+        }
+        super.onDestroy()
     }
 }

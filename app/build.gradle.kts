@@ -1,3 +1,4 @@
+import java.io.File
 import java.util.Properties
 
 plugins {
@@ -28,20 +29,41 @@ android {
 
     val keystorePropsFile = rootProject.file("keystore.properties")
     val hasReleaseKeystore = keystorePropsFile.isFile
+    val allowUnsignedRelease = providers.gradleProperty("beetlehub.allowUnsignedRelease")
+        .map { it.equals("true", ignoreCase = true) }
+        .getOrElse(false)
+    val releaseRequested = gradle.startParameter.taskNames.any { it.contains("Release", ignoreCase = true) }
     val keystoreProps = Properties().apply {
         if (hasReleaseKeystore) {
             keystorePropsFile.inputStream().use { load(it) }
         }
     }
 
+    fun requireKeystoreProp(key: String): String {
+        val value = keystoreProps.getProperty(key)?.trim()
+        if (value.isNullOrEmpty()) {
+            throw GradleException("keystore.properties 缺少或为空字段: $key")
+        }
+        return value
+    }
+
     signingConfigs {
         if (hasReleaseKeystore) {
             create("release") {
-                storeFile = file(keystoreProps.getProperty("storeFile"))
-                storePassword = keystoreProps.getProperty("storePassword")
-                keyAlias = keystoreProps.getProperty("keyAlias")
-                keyPassword = keystoreProps.getProperty("keyPassword")
+                val rawPath = requireKeystoreProp("storeFile")
+                val resolvedStore = File(rawPath).let { if (it.isAbsolute) it else rootProject.file(rawPath) }
+                if (!resolvedStore.isFile) {
+                    throw GradleException("keystore.properties 指定的 storeFile 不存在: ${resolvedStore.absolutePath}")
+                }
+                storeFile = resolvedStore
+                storePassword = requireKeystoreProp("storePassword")
+                keyAlias = requireKeystoreProp("keyAlias")
+                keyPassword = requireKeystoreProp("keyPassword")
             }
+        } else if (releaseRequested && !allowUnsignedRelease) {
+            throw GradleException(
+                "未找到根目录 keystore.properties；请配置签名文件，或显式传入 -Pbeetlehub.allowUnsignedRelease=true"
+            )
         }
     }
 
@@ -86,17 +108,31 @@ android {
         }
     }
 
+    sourceSets {
+        getByName("debug") {
+            assets.srcDir(layout.buildDirectory.dir("generated/remoteAgentAssets/debug"))
+        }
+        getByName("release") {
+            assets.srcDir(layout.buildDirectory.dir("generated/remoteAgentAssets/release"))
+        }
+    }
+
     lint {
-        checkReleaseBuilds = false
+        checkReleaseBuilds = true
+        abortOnError = false
+    }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
     }
 }
 
 afterEvaluate {
     tasks.named("preDebugBuild").configure {
-        dependsOn(":shell:assembleDebug", ":remote-agent:assembleDebug")
+        dependsOn(":shell:assembleDebug", ":remote-agent:exportDebugRemoteAgentDex")
     }
     tasks.named("preReleaseBuild").configure {
-        dependsOn(":shell:assembleRelease", ":remote-agent:assembleRelease")
+        dependsOn(":shell:assembleRelease", ":remote-agent:exportReleaseRemoteAgentDex")
     }
 }
 
@@ -144,4 +180,8 @@ dependencies {
     implementation(libs.androidx.compose.material3)
     implementation(libs.androidx.compose.material.icons.extended)
     debugImplementation(libs.androidx.compose.ui.tooling)
+
+    // Testing
+    testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
 }

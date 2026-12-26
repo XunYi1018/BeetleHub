@@ -13,6 +13,8 @@
 #include "misc.h"
 
 ssize_t fdgets(char *buf, const size_t size, int fd) {
+    if (buf == nullptr || size == 0)
+        return -1;
     buf[0] = '\0';
     ssize_t ret;
     do {
@@ -54,8 +56,10 @@ int copyfileat(int src_path_fd, const char *src_path, int dst_path_fd, const cha
     if ((src_fd = openat(src_path_fd, src_path, O_RDONLY)) == -1)
         return -1;
 
-    if (fstat(src_fd, &stat_buf) == -1)
+    if (fstat(src_fd, &stat_buf) == -1) {
+        close(src_fd);
         return -1;
+    }
 
     dst_fd = openat(dst_path_fd, dst_path, O_WRONLY | O_CREAT | O_TRUNC, stat_buf.st_mode);
     if (dst_fd == -1) {
@@ -71,7 +75,7 @@ int copyfileat(int src_path_fd, const char *src_path, int dst_path_fd, const cha
             count = static_cast<size_t>(size_remaining);
 
         result = sendfile(dst_fd, src_fd, nullptr, count);
-        if (result == -1) {
+        if (result <= 0) {
             close(src_fd);
             close(dst_fd);
             unlink(dst_path);

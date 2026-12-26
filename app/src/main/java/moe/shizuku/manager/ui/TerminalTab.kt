@@ -17,7 +17,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -38,6 +37,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,8 +67,8 @@ fun TerminalTab(
     bottomPadding: Dp = 0.dp,
     modifier: Modifier = Modifier
 ) {
-    var mode by remember { mutableIntStateOf(0) }
-    var input by remember { mutableStateOf("") }
+    var mode by rememberSaveable { mutableIntStateOf(0) }
+    var input by rememberSaveable { mutableStateOf("") }
     var historyIdx by remember { mutableIntStateOf(-1) }
     var showAddScript by remember { mutableStateOf(false) }
     val context = LocalContext.current
@@ -169,7 +169,6 @@ fun TerminalTab(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .imePadding()
                     .clip(RoundedCornerShape(CalTokens.RadiusCard))
                     .background(CalTokens.TerminalBg)
                     .border(1.dp, CalTokens.Hairline, RoundedCornerShape(CalTokens.RadiusCard))

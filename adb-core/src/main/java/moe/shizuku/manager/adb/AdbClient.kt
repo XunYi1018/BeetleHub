@@ -24,6 +24,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLSocket
 
 private const val TAG = "AdbClient"
+private const val MAX_OUTPUT_CHARS = 2 * 1024 * 1024
 
 class AdbClient(
     private val host: String,
@@ -33,60 +34,72 @@ class AdbClient(
     private val readTimeoutMs: Int = 12_000
 ) : Closeable {
 
-    private lateinit var socket: Socket
-    private lateinit var plainInputStream: DataInputStream
-    private lateinit var plainOutputStream: DataOutputStream
+    private var socket: Socket? = null
+    private var plainInputStream: DataInputStream? = null
+    private var plainOutputStream: DataOutputStream? = null
 
     private var useTls = false
-    private lateinit var tlsSocket: SSLSocket
-    private lateinit var tlsInputStream: DataInputStream
-    private lateinit var tlsOutputStream: DataOutputStream
+    private var tlsSocket: SSLSocket? = null
+    private var tlsInputStream: DataInputStream? = null
+    private var tlsOutputStream: DataOutputStream? = null
 
     private val nextLocalId = AtomicInteger(1)
 
-    private val inputStream get() = if (useTls) tlsInputStream else plainInputStream
-    private val outputStream get() = if (useTls) tlsOutputStream else plainOutputStream
+    private val inputStream: DataInputStream
+        get() = (if (useTls) tlsInputStream else plainInputStream)
+            ?: throw AdbException("AdbClient is not connected")
+    private val outputStream: DataOutputStream
+        get() = (if (useTls) tlsOutputStream else plainOutputStream)
+            ?: throw AdbException("AdbClient is not connected")
 
     fun connect() {
-        socket = Socket()
-        socket.tcpNoDelay = true
-        socket.connect(InetSocketAddress(host, port), connectTimeoutMs)
-        if (readTimeoutMs > 0) socket.soTimeout = readTimeoutMs
-        plainInputStream = DataInputStream(socket.getInputStream())
-        plainOutputStream = DataOutputStream(socket.getOutputStream())
+        val sock = Socket()
+        sock.tcpNoDelay = true
+        sock.connect(InetSocketAddress(host, port), connectTimeoutMs)
+        if (readTimeoutMs > 0) sock.soTimeout = readTimeoutMs
+        socket = sock
+        plainInputStream = DataInputStream(sock.getInputStream())
+        plainOutputStream = DataOutputStream(sock.getOutputStream())
 
-        write(A_CNXN, A_VERSION, A_MAXDATA, "host::")
+        try {
+            write(A_CNXN, A_VERSION, A_MAXDATA, "host::")
 
-        var message = read()
-        if (message.command == A_STLS) {
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-                error("Connect to adb with TLS is not supported before Android 10")
-            }
-            write(A_STLS, A_STLS_VERSION, 0)
+            var message = read()
+            if (message.command == A_STLS) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                    error("Connect to adb with TLS is not supported before Android 10")
+                }
+                write(A_STLS, A_STLS_VERSION, 0)
 
-            val sslContext = key.sslContext
-            tlsSocket = sslContext.socketFactory.createSocket(socket, host, port, true) as SSLSocket
-            if (readTimeoutMs > 0) tlsSocket.soTimeout = readTimeoutMs
-            tlsSocket.startHandshake()
-            Log.d(TAG, "TLS handshake succeeded")
+                val sslContext = key.sslContext
+                val ssl = sslContext.socketFactory.createSocket(sock, host, port, true) as SSLSocket
+                if (readTimeoutMs > 0) ssl.soTimeout = readTimeoutMs
+                ssl.startHandshake()
+                key.verifyOrPinPeerCertificate(ssl, host, port)
+                Log.d(TAG, "TLS handshake succeeded")
 
-            tlsInputStream = DataInputStream(tlsSocket.inputStream)
-            tlsOutputStream = DataOutputStream(tlsSocket.outputStream)
-            useTls = true
+                tlsSocket = ssl
+                tlsInputStream = DataInputStream(ssl.inputStream)
+                tlsOutputStream = DataOutputStream(ssl.outputStream)
+                useTls = true
 
-            message = read()
-        } else if (message.command == A_AUTH) {
-            if (message.arg0 != ADB_AUTH_TOKEN) error("Expected ADB_AUTH_TOKEN")
-            write(A_AUTH, ADB_AUTH_SIGNATURE, 0, key.sign(message.data))
-
-            message = read()
-            if (message.command != A_CNXN) {
-                write(A_AUTH, ADB_AUTH_RSAPUBLICKEY, 0, key.adbPublicKey)
                 message = read()
-            }
-        }
+            } else if (message.command == A_AUTH) {
+                if (message.arg0 != ADB_AUTH_TOKEN) error("Expected ADB_AUTH_TOKEN")
+                write(A_AUTH, ADB_AUTH_SIGNATURE, 0, key.sign(message.data))
 
-        if (message.command != A_CNXN) error("Expected A_CNXN, got ${message.toStringShort()}")
+                message = read()
+                if (message.command != A_CNXN) {
+                    write(A_AUTH, ADB_AUTH_RSAPUBLICKEY, 0, key.adbPublicKey)
+                    message = read()
+                }
+            }
+
+            if (message.command != A_CNXN) error("Expected A_CNXN, got ${message.toStringShort()}")
+        } catch (t: Throwable) {
+            close()
+            throw t
+        }
     }
 
     /**
@@ -95,20 +108,37 @@ class AdbClient(
     fun openService(destination: String, listener: ((ByteArray) -> Unit)? = null): String {
         val localId = nextLocalId.getAndIncrement()
         val sb = StringBuilder()
+        var truncated = false
         write(A_OPEN, localId, 0, destination)
 
         var message = read()
+        if (message.arg1 != localId) {
+            error("Unexpected ADB stream id: expected=$localId, got=${message.arg1} (${message.toStringShort()})")
+        }
         when (message.command) {
             A_OKAY -> {
                 while (true) {
                     message = read()
+                    if (message.arg1 != localId) {
+                        error("Unexpected ADB stream id: expected=$localId, got=${message.arg1} (${message.toStringShort()})")
+                    }
                     val remoteId = message.arg0
                     when (message.command) {
                         A_WRTE -> {
                             val bytes = message.data
                             if (message.dataLength > 0 && bytes != null) {
                                 listener?.invoke(bytes)
-                                sb.append(bytes.toString(Charsets.UTF_8))
+                                if (!truncated) {
+                                    val chunk = bytes.toString(Charsets.UTF_8)
+                                    val remain = MAX_OUTPUT_CHARS - sb.length
+                                    if (chunk.length <= remain) {
+                                        sb.append(chunk)
+                                    } else {
+                                        if (remain > 0) sb.append(chunk, 0, remain)
+                                        sb.append("\n[输出已达 2MB 上限并截断]")
+                                        truncated = true
+                                    }
+                                }
                             }
                             write(A_OKAY, localId, remoteId)
                         }
@@ -150,13 +180,19 @@ class AdbClient(
     private fun read(): AdbMessage = AdbMessage.readFrom(inputStream)
 
     override fun close() {
-        runCatching { plainInputStream.close() }
-        runCatching { plainOutputStream.close() }
-        runCatching { socket.close() }
-        if (useTls) {
-            runCatching { tlsInputStream.close() }
-            runCatching { tlsOutputStream.close() }
-            runCatching { tlsSocket.close() }
-        }
+        // 先关闭上层 TLS 流与 SSLSocket，再关闭底层明文流与 Socket
+        runCatching { tlsInputStream?.close() }
+        runCatching { tlsOutputStream?.close() }
+        runCatching { tlsSocket?.close() }
+        runCatching { plainInputStream?.close() }
+        runCatching { plainOutputStream?.close() }
+        runCatching { socket?.close() }
+        tlsInputStream = null
+        tlsOutputStream = null
+        tlsSocket = null
+        plainInputStream = null
+        plainOutputStream = null
+        socket = null
+        useTls = false
     }
 }

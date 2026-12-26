@@ -29,6 +29,7 @@ import kotlinx.coroutines.launch
 import moe.shizuku.manager.MainActivity
 import moe.shizuku.manager.R
 import moe.shizuku.manager.revive.AutoReviveController
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val TAG = "AdbPairingService"
 
@@ -42,6 +43,8 @@ class AdbPairingService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val pairingInProgress = AtomicBoolean(false)
+    private val destroyed = AtomicBoolean(false)
     private var adbMdns: AdbMdns? = null
     private var searching = false
 
@@ -116,28 +119,32 @@ class AdbPairingService : Service() {
         if (notification != null) {
             postOrPromoteForeground(notification)
         }
-        return START_REDELIVER_INTENT
+        // 使用 START_NOT_STICKY 防止进程被杀重启后重放过期的配对码
+        return START_NOT_STICKY
     }
 
     private fun postOrPromoteForeground(notification: Notification) {
+        if (destroyed.get()) return
         val runBlock = {
-            val nm = getSystemService(NotificationManager::class.java)
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    startForeground(
-                        NOTIFICATION_ID,
-                        notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE
-                    )
-                } else {
-                    startForeground(NOTIFICATION_ID, notification)
-                }
-            } catch (e: Throwable) {
-                Log.w(TAG, "startForeground failed: ${e.message}")
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
-                    nm.notify(NOTIFICATION_ID, notification)
-                } else {
-                    nm.notify(NOTIFICATION_ID, notification)
+            if (!destroyed.get()) {
+                val nm = getSystemService(NotificationManager::class.java)
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        startForeground(
+                            NOTIFICATION_ID,
+                            notification,
+                            ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE
+                        )
+                    } else {
+                        startForeground(NOTIFICATION_ID, notification)
+                    }
+                } catch (e: Throwable) {
+                    Log.w(TAG, "startForeground failed: ${e.message}")
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && e is ForegroundServiceStartNotAllowedException) {
+                        nm.notify(NOTIFICATION_ID, notification)
+                    } else {
+                        nm.notify(NOTIFICATION_ID, notification)
+                    }
                 }
             }
         }
@@ -172,43 +179,51 @@ class AdbPairingService : Service() {
     }
 
     private fun performPairing(port: Int, code: String) {
+        if (!pairingInProgress.compareAndSet(false, true)) {
+            Log.d(TAG, "Pairing already in progress; ignoring duplicate reply")
+            return
+        }
         _pairingStatus.value = "正在配对 $port …"
         scope.launch {
-            val (ok, pairMsg) = AutoReviveController.pairLocalDirect(applicationContext, port, code)
-            val nm = getSystemService(NotificationManager::class.java)
-            if (ok) {
-                stopSearch()
-                _discoveredPairingPort.value = null
-                _pairingStatus.value = "配对成功，正在拉起 Shizuku…"
-                delay(400)
-                // 配对完成后无线调试处于开启状态，即使尚未授予 WRITE_SECURE_SETTINGS 也直接探测连接并拉起
-                val (started, startMsg) = AutoReviveController.reviveViaWirelessAdb(
-                    applicationContext,
-                    timeoutSec = 10L
-                )
-                _pairingStatus.value = startMsg
-                nm.notify(
-                    NOTIFICATION_ID,
-                    baseNotificationBuilder()
-                        .setOngoing(false)
-                        .setContentTitle(if (started) "配对并启动成功" else "配对成功，等待启动")
-                        .setContentText(startMsg)
-                        .build()
-                )
-            } else {
-                _pairingStatus.value = pairMsg
-                nm.notify(
-                    NOTIFICATION_ID,
-                    baseNotificationBuilder()
-                        .setOngoing(false)
-                        .setContentTitle("无线调试配对失败")
-                        .setContentText(pairMsg)
-                        .addAction(buildStopAction())
-                        .build()
-                )
+            try {
+                val (ok, pairMsg) = AutoReviveController.pairLocalDirect(applicationContext, port, code)
+                val nm = getSystemService(NotificationManager::class.java)
+                if (ok) {
+                    stopSearch()
+                    _discoveredPairingPort.value = null
+                    _pairingStatus.value = "配对成功，正在拉起 Shizuku…"
+                    delay(400)
+                    // 配对完成后无线调试处于开启状态，即使尚未授予 WRITE_SECURE_SETTINGS 也直接探测连接并拉起
+                    val (started, startMsg) = AutoReviveController.reviveViaWirelessAdb(
+                        applicationContext,
+                        timeoutSec = 10L
+                    )
+                    _pairingStatus.value = startMsg
+                    nm.notify(
+                        NOTIFICATION_ID,
+                        baseNotificationBuilder()
+                            .setOngoing(false)
+                            .setContentTitle(if (started) "配对并启动成功" else "配对成功，等待启动")
+                            .setContentText(startMsg)
+                            .build()
+                    )
+                } else {
+                    _pairingStatus.value = pairMsg
+                    nm.notify(
+                        NOTIFICATION_ID,
+                        baseNotificationBuilder()
+                            .setOngoing(false)
+                            .setContentTitle("无线调试配对失败")
+                            .setContentText(pairMsg)
+                            .addAction(buildStopAction())
+                            .build()
+                    )
+                }
+            } finally {
+                pairingInProgress.set(false)
+                stopForeground(STOP_FOREGROUND_DETACH)
+                stopSelf()
             }
-            stopForeground(STOP_FOREGROUND_DETACH)
-            stopSelf()
         }
     }
 
@@ -318,6 +333,8 @@ class AdbPairingService : Service() {
     }
 
     override fun onDestroy() {
+        destroyed.set(true)
+        mainHandler.removeCallbacksAndMessages(null)
         stopSearch()
         scope.cancel()
         super.onDestroy()

@@ -17,30 +17,30 @@ namespace se {
         char *buf;
         size_t size;
         int errno_hold;
-        ssize_t ret;
+        int ret = -1;
+        ssize_t bytes_read;
 
-        size = sysconf(_SC_PAGE_SIZE);
+        size = static_cast<size_t>(sysconf(_SC_PAGE_SIZE));
         buf = (char *) malloc(size);
         if (!buf) {
-            ret = -1;
             goto out;
         }
         memset(buf, 0, size);
 
         do {
-            ret = read(fd, buf, size - 1);
-        } while (ret < 0 && errno == EINTR);
-        if (ret < 0)
+            bytes_read = read(fd, buf, size - 1);
+        } while (bytes_read < 0 && errno == EINTR);
+        if (bytes_read < 0)
             goto out2;
 
-        if (ret == 0) {
+        if (bytes_read == 0) {
             *context = nullptr;
+            ret = 0;
             goto out2;
         }
 
         *context = strdup(buf);
         if (!(*context)) {
-            ret = -1;
             goto out2;
         }
         ret = 0;
@@ -50,7 +50,7 @@ namespace se {
         errno_hold = errno;
         close(fd);
         errno = errno_hold;
-        return 0;
+        return ret;
     }
 
     static int __setcon(const char *ctx) {
@@ -96,10 +96,15 @@ namespace se {
         if (handle == nullptr)
             return;
 
-        getcon = (getcon_t *) dlsym(handle, "getcon");
-        setcon = (setcon_t *) dlsym(handle, "setcon");
-        setfilecon = (setfilecon_t *) dlsym(handle, "setfilecon");
-        selinux_check_access = (selinux_check_access_t *) dlsym(handle, "selinux_check_access");
-        freecon = (freecon_t *) (dlsym(handle, "freecon"));
+        if (void *sym = dlsym(handle, "getcon"))
+            getcon = (getcon_t *) sym;
+        if (void *sym = dlsym(handle, "setcon"))
+            setcon = (setcon_t *) sym;
+        if (void *sym = dlsym(handle, "setfilecon"))
+            setfilecon = (setfilecon_t *) sym;
+        if (void *sym = dlsym(handle, "selinux_check_access"))
+            selinux_check_access = (selinux_check_access_t *) sym;
+        if (void *sym = dlsym(handle, "freecon"))
+            freecon = (freecon_t *) sym;
     }
 }

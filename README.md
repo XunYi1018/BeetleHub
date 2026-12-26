@@ -44,7 +44,7 @@
 ./gradlew :adb-core:testDebugUnitTest :privileged-core:testDebugUnitTest :app:assembleDebug --no-daemon --no-parallel
 ```
 
-如需构建签名版 **Release APK**，在项目根目录创建 `keystore.properties`（已被 `.gitignore` 忽略，切勿提交）：
+如需构建签名版 **Release APK**，在项目根目录创建 `keystore.properties`（已被 `.gitignore` 忽略，切勿提交；`storeFile` 支持绝对路径或相对项目根目录的路径，4 个字段均必填）：
 
 ```properties
 storeFile=/path/to/your-release.jks
@@ -53,7 +53,7 @@ keyAlias=your_alias
 keyPassword=your_key_password
 ```
 
-然后执行：
+然后执行（若确需构建未签名验证包，可显式追加 `-Pbeetlehub.allowUnsignedRelease=true`）：
 
 ```bash
 ./gradlew :app:assembleRelease --no-daemon --no-parallel

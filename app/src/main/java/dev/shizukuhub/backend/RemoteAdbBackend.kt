@@ -16,18 +16,35 @@ import dev.shizukuhub.privileged.AppSummary
 import dev.shizukuhub.privileged.OpResult
 import dev.shizukuhub.privileged.PrivilegedOps
 import dev.shizukuhub.privileged.ShellFallbackPrivilegedOps
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import moe.shizuku.manager.HubPrefs
 import moe.shizuku.manager.adb.AdbKey
 import moe.shizuku.manager.adb.PreferenceAdbKeyStore
 import java.io.ByteArrayInputStream
+import java.io.Closeable
 import java.io.File
 import java.util.concurrent.atomic.AtomicLong
 
 private const val TAG = "RemoteAdbBackend"
 private const val REMOTE_AGENT_PATH = "/data/local/tmp/shizuku_hub_agent.dex"
 private const val PROTOCOL_PREFIX = "@@SHUB@@"
+private const val MAX_AGENT_LINE_BUF_CHARS = 2 * 1024 * 1024
+
+internal interface RemoteAgentSession : Closeable {
+    val isAlive: Boolean
+    fun sendCommand(command: String)
+    suspend fun readOutput(): String?
+}
+
+internal interface AgentTransportBridge {
+    fun isConnected(): Boolean
+    fun openAgentSession(): RemoteAgentSession
+    fun execCleanup(command: String, timeoutMs: Long)
+}
 
 /**
  * 远端 Wi-Fi ADB 后端：
@@ -44,10 +61,38 @@ class RemoteAdbBackend(
     override val kind: BackendKind = BackendKind.REMOTE_WIFI
 ) : DeviceBackend {
 
+    @Volatile
     private var connection: AdbConnection? = null
     private val shellFallback = ShellFallbackPrivilegedOps { cmd -> exec(cmd) }
     private val remoteAgentOps: RemoteDexPrivilegedOps by lazy {
-        RemoteDexPrivilegedOps(context, { ensureConnected() }, shellFallback)
+        RemoteDexPrivilegedOps(
+            bridge = object : AgentTransportBridge {
+                override fun isConnected(): Boolean = connection?.isConnected == true
+
+                override fun openAgentSession(): RemoteAgentSession {
+                    val conn = ensureConnected()
+                    val dexBytes = context.assets.open("remote_agent.dex").use { it.readBytes() }
+                    conn.pushFile(REMOTE_AGENT_PATH, ByteArrayInputStream(dexBytes))
+                    val session = conn.openShellSession()
+                    session.sendCommand("CLASSPATH=$REMOTE_AGENT_PATH app_process / dev.shizukuhub.agent.RemoteAgentMain")
+                    return object : RemoteAgentSession {
+                        override val isAlive: Boolean get() = session.isAlive
+                        override fun sendCommand(command: String) = session.sendCommand(command)
+                        override suspend fun readOutput(): String? = session.readOutput()
+                        override fun close() = session.close()
+                    }
+                }
+
+                override fun execCleanup(command: String, timeoutMs: Long) {
+                    // 严格禁止在 close/cleanup 中触发 ensureConnected() 反向建连
+                    val cur = connection ?: return
+                    if (cur.isConnected) {
+                        cur.execCommand(command, timeoutMs = timeoutMs)
+                    }
+                }
+            },
+            fallback = shellFallback
+        )
     }
 
     override val isConnected: Boolean
@@ -62,10 +107,16 @@ class RemoteAdbBackend(
         val current = connection
         if (current != null && current.isConnected) return current
         runCatching { current?.close() }
+        connection = null
         val key = AdbKey(PreferenceAdbKeyStore(HubPrefs.prefs), "beetlehub")
         val transport = TcpAdbTransport(host, port)
         val conn = AdbConnection(transport, key, hostForTls = host, portForTls = port)
-        conn.connect()
+        try {
+            conn.connect()
+        } catch (e: Throwable) {
+            runCatching { conn.close() }
+            throw e
+        }
         connection = conn
         return conn
     }
@@ -76,7 +127,7 @@ class RemoteAdbBackend(
         return runCatching {
             ensureConnected().execCommand(command)
         }.getOrElse {
-            "错误：${it.message}"
+            formatBackendError(it)
         }
     }
 
@@ -114,94 +165,154 @@ class RemoteAdbBackend(
 
     override fun close() {
         remoteAgentOps.shutdownAndClean()
-        runCatching { connection?.close() }
-        connection = null
+        val old = synchronized(this) {
+            val c = connection
+            connection = null
+            c
+        }
+        runCatching { old?.close() }
     }
 }
 
-private class RemoteDexPrivilegedOps(
-    private val context: Context,
-    private val connProvider: () -> AdbConnection,
-    private val fallback: ShellFallbackPrivilegedOps
+internal class RemoteDexPrivilegedOps(
+    private val bridge: AgentTransportBridge,
+    private val fallback: PrivilegedOps,
+    private val callTimeoutMs: Long = 15_000L
 ) : PrivilegedOps {
 
+    private sealed interface ReadLineResult {
+        data class Line(val payload: String) : ReadLineResult
+        data object Eof : ReadLineResult
+        data object Timeout : ReadLineResult
+    }
+
+    private val lock = Any()
     private val reqId = AtomicLong(1)
-    private var agentSession: AdbShellSession? = null
+    private var agentSession: RemoteAgentSession? = null
+    private val lineBuf = StringBuilder()
     private var agentFailed = false
 
-    @Synchronized
-    private fun ensureAgent(): AdbShellSession? {
+    private fun closeAgentSessionLocked(markFailed: Boolean) {
+        runCatching { agentSession?.close() }
+        agentSession = null
+        lineBuf.clear()
+        if (markFailed) agentFailed = true
+    }
+
+    private fun ensureAgentLocked(): RemoteAgentSession? {
         if (agentFailed) return null
         val cur = agentSession
         if (cur != null && cur.isAlive) return cur
+        if (cur != null) {
+            closeAgentSessionLocked(markFailed = false)
+        }
         return runCatching {
-            val conn = connProvider()
-            val dexBytes = context.assets.open("remote_agent.dex").use { it.readBytes() }
-            conn.pushFile(REMOTE_AGENT_PATH, ByteArrayInputStream(dexBytes))
-            val session = conn.openShellSession()
-            session.sendCommand("CLASSPATH=$REMOTE_AGENT_PATH app_process / dev.shizukuhub.agent.RemoteAgentMain")
+            val session = bridge.openAgentSession()
             agentSession = session
             session
         }.onFailure {
             Log.w(TAG, "remote_agent.dex unavailable, falling back to pure shell: ${it.message}")
-            agentFailed = true
+            closeAgentSessionLocked(markFailed = true)
         }.getOrNull()
     }
 
-    @Synchronized
     private fun callAgent(method: String, params: Map<String, com.google.gson.JsonElement> = emptyMap()): AgentResponse? {
-        val session = ensureAgent() ?: return null
-        val id = reqId.getAndIncrement()
-        return runCatching {
-            val encoded = AgentCodec.encodeRequest(AgentRequest(id, method, params))
-            session.sendCommand(encoded)
-            val deadline = System.currentTimeMillis() + 15_000L
-            val buf = StringBuilder()
-            while (System.currentTimeMillis() < deadline) {
-                val respLine = readNextLineWithPrefix(buf, session)
-                if (respLine != null) {
-                    return AgentCodec.decodeResponse(respLine)
-                }
-            }
-            null
-        }.onFailure {
-            Log.w(TAG, "callAgent($method) failed: ${it.message}")
-            agentFailed = true
-        }.getOrNull()
-    }
-
-    private fun readNextLineWithPrefix(buf: StringBuilder, session: AdbShellSession): String? {
-        // 同步轮询避免侵入 UI 线程
-        val lineRef = kotlinx.coroutines.runBlocking {
-            kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+        synchronized(lock) {
+            val session = ensureAgentLocked() ?: return null
+            val id = reqId.getAndIncrement()
+            try {
+                val encoded = AgentCodec.encodeRequest(AgentRequest(id, method, params))
+                session.sendCommand(encoded)
+                val deadline = System.currentTimeMillis() + callTimeoutMs
                 while (true) {
-                    val chunk = session.readOutput() ?: return@withTimeoutOrNull null
-                    buf.append(chunk)
-                    while (true) {
-                        val nl = buf.indexOf('\n')
-                        if (nl < 0) break
-                        val line = buf.substring(0, nl).trim()
-                        buf.delete(0, nl + 1)
-                        if (line.startsWith(PROTOCOL_PREFIX)) {
-                            return@withTimeoutOrNull line.removePrefix(PROTOCOL_PREFIX)
+                    val remainingMs = deadline - System.currentTimeMillis()
+                    if (remainingMs <= 0L) {
+                        Log.w(TAG, "callAgent($method) timed out after ${callTimeoutMs}ms")
+                        closeAgentSessionLocked(markFailed = true)
+                        return null
+                    }
+                    when (val res = readNextLineWithPrefix(session, remainingMs)) {
+                        is ReadLineResult.Line -> {
+                            val decoded = runCatching { AgentCodec.decodeResponse(res.payload) }.getOrNull()
+                            if (decoded == null) {
+                                Log.w(TAG, "callAgent($method) received malformed response")
+                                continue
+                            }
+                            if (decoded.id == id) {
+                                return decoded
+                            }
+                            // 丢弃迟到的旧请求响应，避免跨方法数据错乱
+                            Log.w(TAG, "callAgent($method) ignored stale response id=${decoded.id}, expected=$id")
+                        }
+                        ReadLineResult.Eof -> {
+                            Log.w(TAG, "callAgent($method) hit EOF, closing remote agent")
+                            closeAgentSessionLocked(markFailed = true)
+                            return null
+                        }
+                        ReadLineResult.Timeout -> {
+                            Log.w(TAG, "callAgent($method) read timeout")
+                            closeAgentSessionLocked(markFailed = true)
+                            return null
                         }
                     }
                 }
-                @Suppress("UNREACHABLE_CODE")
-                null
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.w(TAG, "callAgent($method) failed: ${t.message}")
+                closeAgentSessionLocked(markFailed = true)
+                return null
             }
         }
-        return lineRef
+    }
+
+    private fun readNextLineWithPrefix(session: RemoteAgentSession, timeoutMs: Long): ReadLineResult {
+        val buffered = extractNextProtocolLine()
+        if (buffered != null) return ReadLineResult.Line(buffered)
+        return runBlocking {
+            val found = withTimeoutOrNull(timeoutMs) {
+                while (true) {
+                    val chunk = session.readOutput() ?: return@withTimeoutOrNull ReadLineResult.Eof
+                    if (lineBuf.length + chunk.length > MAX_AGENT_LINE_BUF_CHARS) {
+                        lineBuf.clear()
+                    }
+                    lineBuf.append(chunk)
+                    val line = extractNextProtocolLine()
+                    if (line != null) return@withTimeoutOrNull ReadLineResult.Line(line)
+                }
+                @Suppress("UNREACHABLE_CODE")
+                ReadLineResult.Eof
+            }
+            found ?: ReadLineResult.Timeout
+        }
+    }
+
+    private fun extractNextProtocolLine(): String? {
+        while (true) {
+            val nl = lineBuf.indexOf('\n')
+            if (nl < 0) return null
+            val line = lineBuf.substring(0, nl).trim()
+            lineBuf.delete(0, nl + 1)
+            if (line.startsWith(PROTOCOL_PREFIX)) {
+                return line.removePrefix(PROTOCOL_PREFIX)
+            }
+        }
     }
 
     fun shutdownAndClean() {
-        runCatching {
-            agentSession?.sendCommand(AgentCodec.encodeRequest(AgentRequest(0, AgentMethods.SHUTDOWN)))
-            agentSession?.close()
-        }
-        agentSession = null
-        runCatching {
-            connProvider().execCommand("rm -f $REMOTE_AGENT_PATH", timeoutMs = 5_000L)
+        synchronized(lock) {
+            val cur = agentSession
+            if (cur != null) {
+                runCatching {
+                    cur.sendCommand(AgentCodec.encodeRequest(AgentRequest(0, AgentMethods.SHUTDOWN)))
+                }
+                closeAgentSessionLocked(markFailed = false)
+            }
+            if (bridge.isConnected()) {
+                runCatching {
+                    bridge.execCleanup("rm -f $REMOTE_AGENT_PATH", timeoutMs = 5_000L)
+                }
+            }
         }
     }
 

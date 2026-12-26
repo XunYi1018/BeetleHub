@@ -8,6 +8,7 @@ import dev.shizukuhub.privileged.ApkInstallRequest
 import dev.shizukuhub.privileged.AppOpMode
 import dev.shizukuhub.privileged.HiddenApiPrivilegedOps
 import java.io.BufferedReader
+import java.io.File
 import java.io.InputStreamReader
 import java.io.PrintStream
 
@@ -19,9 +20,15 @@ import java.io.PrintStream
 object RemoteAgentMain {
 
     private const val PROTOCOL_PREFIX = "@@SHUB@@"
+    private const val SELF_DEX_PATH = "/data/local/tmp/shizuku_hub_agent.dex"
 
     @JvmStatic
     fun main(args: Array<String>) {
+        // 尽力在进程正常/收到终止信号退出时清理临时 dex
+        Runtime.getRuntime().addShutdownHook(Thread {
+            runCatching { File(SELF_DEX_PATH).delete() }
+        })
+
         val out: PrintStream = System.out
         val ops = HiddenApiPrivilegedOps()
         val reader = BufferedReader(InputStreamReader(System.`in`, Charsets.UTF_8))
@@ -93,7 +100,11 @@ object RemoteAgentMain {
                 userId = p["userId"]?.asInt ?: 0
             )
             AgentMethods.INSTALL_APKS -> {
-                val request = AgentCodec.gson.fromJson(p["request"], ApkInstallRequest::class.java)
+                val reqElement = p["request"]?.takeUnless { it.isJsonNull } ?: error("missing request")
+                val request = AgentCodec.gson.fromJson(reqElement, ApkInstallRequest::class.java)
+                    ?: error("invalid request")
+                @Suppress("SENSELESS_COMPARISON")
+                if (request.paths == null) error("missing request.paths")
                 ops.installApks(request)
             }
             else -> error("Unknown method: ${req.method}")

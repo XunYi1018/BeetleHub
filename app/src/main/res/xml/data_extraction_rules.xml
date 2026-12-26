@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="shizuku_adb_hub.xml" />
+        <exclude domain="sharedpref" path="shizuku_adb_hub_ce.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="shizuku_adb_hub.xml" />
+        <exclude domain="sharedpref" path="shizuku_adb_hub_ce.xml" />
+    </device-transfer>
+</data-extraction-rules>

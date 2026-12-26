@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -27,6 +28,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -170,6 +172,7 @@ fun DevicesTab(
         var name by remember { mutableStateOf("") }
         var host by remember { mutableStateOf("") }
         var port by remember { mutableStateOf("5555") }
+        var errorText by remember { mutableStateOf<String?>(null) }
         AlertDialog(
             containerColor = CalTokens.GlassSurfaceStrong,
             shape = RoundedCornerShape(CalTokens.RadiusSheet),
@@ -178,8 +181,20 @@ fun DevicesTab(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("备注名称（可选）") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), colors = calOutlinedTextFieldColors(), modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("IP 地址") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), colors = calOutlinedTextFieldColors(), modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = port, onValueChange = { port = it }, label = { Text("端口（默认 5555）") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), colors = calOutlinedTextFieldColors(), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = host, onValueChange = { host = it; errorText = null }, label = { Text("IP 地址或主机名") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), colors = calOutlinedTextFieldColors(), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(
+                        value = port,
+                        onValueChange = { port = it.filter(Char::isDigit).take(5); errorText = null },
+                        label = { Text("端口（1–65535，默认 5555）") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        shape = RoundedCornerShape(CalTokens.RadiusCell),
+                        colors = calOutlinedTextFieldColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (errorText != null) {
+                        Text(errorText.orEmpty(), fontSize = 12.5.sp, color = CalTokens.Danger)
+                    }
                 }
             },
             confirmButton = {
@@ -187,10 +202,15 @@ fun DevicesTab(
                     text = "连接并保存",
                     height = 40.dp,
                     onClick = {
-                        val p = port.toIntOrNull() ?: 5555
-                        if (host.isNotBlank()) {
-                            vm.saveAndConnectDevice(name, host, p)
-                            showAddDialog = false
+                        val cleanHost = host.trim()
+                        val p = port.toIntOrNull()
+                        when {
+                            cleanHost.isEmpty() -> errorText = "请输入设备 IP 地址"
+                            p == null || p !in 1..65535 -> errorText = "端口必须为 1–65535 之间的数字"
+                            else -> {
+                                vm.saveAndConnectDevice(name, cleanHost, p)
+                                showAddDialog = false
+                            }
                         }
                     }
                 )
@@ -207,6 +227,7 @@ fun DevicesTab(
         var pairPort by remember { mutableStateOf("") }
         var code by remember { mutableStateOf("") }
         var connectPort by remember { mutableStateOf("") }
+        var errorText by remember { mutableStateOf<String?>(null) }
         AlertDialog(
             containerColor = CalTokens.GlassSurfaceStrong,
             shape = RoundedCornerShape(CalTokens.RadiusSheet),
@@ -215,10 +236,40 @@ fun DevicesTab(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("设备名称") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), colors = calOutlinedTextFieldColors(), modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("IP 地址") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), colors = calOutlinedTextFieldColors(), modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = pairPort, onValueChange = { pairPort = it }, label = { Text("配对端口") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), colors = calOutlinedTextFieldColors(), modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = code, onValueChange = { code = it }, label = { Text("6 位配对码") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), colors = calOutlinedTextFieldColors(), modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = connectPort, onValueChange = { connectPort = it }, label = { Text("连接端口（可选）") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), colors = calOutlinedTextFieldColors(), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = host, onValueChange = { host = it; errorText = null }, label = { Text("IP 地址或主机名") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), colors = calOutlinedTextFieldColors(), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(
+                        value = pairPort,
+                        onValueChange = { pairPort = it.filter(Char::isDigit).take(5); errorText = null },
+                        label = { Text("配对端口（1–65535）") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        shape = RoundedCornerShape(CalTokens.RadiusCell),
+                        colors = calOutlinedTextFieldColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = code,
+                        onValueChange = { code = it.filter(Char::isDigit).take(6); errorText = null },
+                        label = { Text("6 位配对码") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        shape = RoundedCornerShape(CalTokens.RadiusCell),
+                        colors = calOutlinedTextFieldColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = connectPort,
+                        onValueChange = { connectPort = it.filter(Char::isDigit).take(5); errorText = null },
+                        label = { Text("连接端口（可选，1–65535）") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        singleLine = true,
+                        shape = RoundedCornerShape(CalTokens.RadiusCell),
+                        colors = calOutlinedTextFieldColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (errorText != null) {
+                        Text(errorText.orEmpty(), fontSize = 12.5.sp, color = CalTokens.Danger)
+                    }
                 }
             },
             confirmButton = {
@@ -226,10 +277,18 @@ fun DevicesTab(
                     text = "开始配对",
                     height = 40.dp,
                     onClick = {
-                        val pp = pairPort.toIntOrNull() ?: return@CalPillPrimaryButton
-                        if (host.isNotBlank() && code.isNotBlank()) {
-                            vm.pairAndSaveDevice(name, host.trim(), pp, code.trim(), connectPort.toIntOrNull())
-                            showPairDialog = false
+                        val cleanHost = host.trim()
+                        val pp = pairPort.toIntOrNull()
+                        val cp = if (connectPort.isBlank()) null else connectPort.toIntOrNull()
+                        when {
+                            cleanHost.isEmpty() -> errorText = "请输入目标设备 IP 地址"
+                            pp == null || pp !in 1..65535 -> errorText = "配对端口必须为 1–65535 之间的数字"
+                            code.length != 6 || !code.all(Char::isDigit) -> errorText = "请输入完整的 6 位数字配对码"
+                            connectPort.isNotBlank() && (cp == null || cp !in 1..65535) -> errorText = "连接端口必须为 1–65535 之间的数字"
+                            else -> {
+                                vm.pairAndSaveDevice(name.trim(), cleanHost, pp, code, cp)
+                                showPairDialog = false
+                            }
                         }
                     }
                 )

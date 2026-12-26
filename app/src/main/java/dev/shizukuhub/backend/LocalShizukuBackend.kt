@@ -6,16 +6,97 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
-import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.lang.reflect.InvocationTargetException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+
+private const val EXEC_TIMEOUT_SEC = 30L
+private const val PUSH_TIMEOUT_SEC = 120L
+private const val MAX_EXEC_STREAM_BYTES = 2 * 1024 * 1024
+private const val MAX_SHELL_CHUNK_CHARS = 4096
+
+internal fun formatBackendError(t: Throwable): String {
+    val causeMsg = (t as? InvocationTargetException)?.targetException?.message
+        ?: t.cause?.message
+        ?: t.message
+        ?: t.javaClass.simpleName
+    return "错误：$causeMsg"
+}
+
+internal fun readStreamBounded(stream: InputStream, maxBytes: Int = MAX_EXEC_STREAM_BYTES): String {
+    val out = ByteArrayOutputStream()
+    val buf = ByteArray(8192)
+    var truncated = false
+    while (true) {
+        val n = stream.read(buf)
+        if (n <= 0) break
+        val remain = maxBytes - out.size()
+        if (remain > 0) {
+            out.write(buf, 0, minOf(n, remain))
+        }
+        if (n > remain) {
+            truncated = true
+            // 丢弃剩余数据以免子进程阻塞在管道写端
+            while (stream.read(buf) > 0) {
+                // drain
+            }
+            break
+        }
+    }
+    val text = out.toString(Charsets.UTF_8.name())
+    return if (truncated) "$text\n[输出超过上限，已截断]" else text
+}
+
+internal fun runProcessWithTimeout(
+    proc: Process,
+    timeoutSec: Long = EXEC_TIMEOUT_SEC,
+    maxBytes: Int = MAX_EXEC_STREAM_BYTES
+): String {
+    var outText = ""
+    var errText = ""
+    val outThread = Thread({
+        runCatching { outText = readStreamBounded(proc.inputStream, maxBytes) }
+    }, "sh-stdout").apply { isDaemon = true; start() }
+    val errThread = Thread({
+        runCatching { errText = readStreamBounded(proc.errorStream, maxBytes) }
+    }, "sh-stderr").apply { isDaemon = true; start() }
+
+    val finished = try {
+        proc.waitFor(timeoutSec, TimeUnit.SECONDS)
+    } catch (e: InterruptedException) {
+        Thread.currentThread().interrupt()
+        runCatching { proc.destroyForcibly() }
+        outThread.join(300)
+        errThread.join(300)
+        return "错误：命令执行被中断"
+    }
+
+    if (!finished) {
+        runCatching { proc.destroyForcibly() }
+        runCatching { proc.inputStream.close() }
+        runCatching { proc.errorStream.close() }
+        outThread.join(500)
+        errThread.join(500)
+        return "错误：命令执行超时 (${timeoutSec}s)"
+    }
+
+    outThread.join(1_000)
+    errThread.join(1_000)
+    return if (errText.isNotBlank() && outText.isBlank()) errText
+    else if (errText.isNotBlank()) "$outText\n$errText"
+    else outText
+}
 
 /**
  * 本机后端：优先通过 Shizuku Binder（uid=2000）执行特权操作与交互 Shell。
@@ -37,12 +118,9 @@ class LocalShizukuBackend : DeviceBackend {
         }
         return runCatching {
             val proc = ShizukuShellHelper.newProcess(arrayOf("sh", "-c", command), null, null)
-            val out = BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText() }
-            val err = BufferedReader(InputStreamReader(proc.errorStream)).use { it.readText() }
-            proc.waitFor()
-            if (err.isNotBlank() && out.isBlank()) err else if (err.isNotBlank()) "$out\n$err" else out
+            runProcessWithTimeout(proc, timeoutSec = EXEC_TIMEOUT_SEC)
         }.getOrElse {
-            "错误：${it.message}"
+            formatBackendError(it)
         }
     }
 
@@ -61,7 +139,11 @@ class LocalShizukuBackend : DeviceBackend {
                 out.write(bytes)
                 out.flush()
             }
-            proc.waitFor() == 0
+            if (!proc.waitFor(PUSH_TIMEOUT_SEC, TimeUnit.SECONDS)) {
+                runCatching { proc.destroyForcibly() }
+                return false
+            }
+            proc.exitValue() == 0
         }.getOrDefault(false)
     }
 
@@ -81,7 +163,11 @@ class LocalShizukuBackend : DeviceBackend {
                     out.flush()
                 }
             }
-            proc.waitFor() == 0
+            if (!proc.waitFor(PUSH_TIMEOUT_SEC, TimeUnit.SECONDS)) {
+                runCatching { proc.destroyForcibly() }
+                return false
+            }
+            proc.exitValue() == 0
         }.getOrDefault(false)
     }
 
@@ -90,14 +176,19 @@ class LocalShizukuBackend : DeviceBackend {
 
 private class LocalShizukuShellSession : ShellSessionHandle {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val channel = Channel<String>(Channel.UNLIMITED)
+    private val channel = Channel<String>(
+        capacity = 512,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
     private val alive = AtomicBoolean(true)
 
     override val output: Flow<String> = channel.receiveAsFlow()
     override val isAlive: Boolean get() = alive.get()
 
+    private val isShizukuShell: Boolean = Shizuku.pingBinder()
+
     private val process: Process? = runCatching {
-        if (Shizuku.pingBinder()) {
+        if (isShizukuShell) {
             ShizukuShellHelper.newProcess(arrayOf("sh"), null, null)
         } else {
             ProcessBuilder("sh").redirectErrorStream(true).start()
@@ -112,6 +203,9 @@ private class LocalShizukuShellSession : ShellSessionHandle {
             channel.trySend("无法启动 Shell 进程\n")
             channel.close()
         } else {
+            if (!isShizukuShell) {
+                channel.trySend("[已降级：应用沙盒 Shell（无 Shizuku 特权）]\n")
+            }
             scope.launch {
                 runCatching {
                     val reader = InputStreamReader(process.inputStream, Charsets.UTF_8)
@@ -119,7 +213,12 @@ private class LocalShizukuShellSession : ShellSessionHandle {
                     while (alive.get()) {
                         val n = reader.read(buf)
                         if (n <= 0) break
-                        channel.trySend(String(buf, 0, n))
+                        val chunk = if (n > MAX_SHELL_CHUNK_CHARS) {
+                            String(buf, 0, MAX_SHELL_CHUNK_CHARS)
+                        } else {
+                            String(buf, 0, n)
+                        }
+                        channel.trySend(chunk)
                     }
                 }
                 alive.set(false)
@@ -153,20 +252,15 @@ private class LocalShizukuShellSession : ShellSessionHandle {
     }
 
     override fun sendCtrlC() {
-        scope.launch {
-            runCatching {
-                process?.outputStream?.apply {
-                    write(0x03)
-                    flush()
-                }
-            }
-        }
+        // 本机 sh 通过普通管道连接而非 PTY，写入 0x03 字节无法发送 SIGINT
+        channel.trySend("\n[提示：本机非 PTY 管道不支持 Ctrl+C 中断信号，如需中止卡住的命令请点击「重连」重置会话]\n")
     }
 
     override fun close() {
         if (!alive.compareAndSet(true, false)) return
         runCatching { writer?.close() }
         runCatching { process?.destroy() }
+        runCatching { process?.destroyForcibly() }
         channel.close()
         scope.cancel()
     }
