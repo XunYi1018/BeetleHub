@@ -1,0 +1,2 @@
+RikkaApps/Shizuku: b844bc491f1790c72328e1a8e5b2349f8978f0ea
+RikkaApps/Shizuku-API: 5ab1d6f844ca6d24fff691bdaa3bc44c308ce1ca

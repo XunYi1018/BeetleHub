@@ -1,0 +1,17 @@
+*.iml
+.gradle/
+.kotlin/
+.cxx/
+/local.properties
+/.idea/
+.DS_Store
+**/build/
+/out/
+*.keystore
+*.jks
+*.p12
+keystore.properties
+*.apk
+*.aab
+app/src/main/assets/rish_shizuku.dex
+app/src/main/assets/remote_agent.dex

@@ -1,0 +1,239 @@
+package moe.shizuku.manager.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import moe.shizuku.manager.ui.theme.CalBadge
+import moe.shizuku.manager.ui.theme.CalDangerOutlineButton
+import moe.shizuku.manager.ui.theme.CalLiveDot
+import moe.shizuku.manager.ui.theme.CalPillPrimaryButton
+import moe.shizuku.manager.ui.theme.CalSecondaryButton
+import moe.shizuku.manager.ui.theme.CalSectionHeader
+import moe.shizuku.manager.ui.theme.CalTableFrame
+import moe.shizuku.manager.ui.theme.CalTableRow
+import moe.shizuku.manager.ui.theme.CalTokens
+
+@Composable
+fun DevicesTab(
+    state: HubUiState,
+    vm: MainViewModel,
+    isWide: Boolean,
+    modifier: Modifier = Modifier
+) {
+    var showAddDialog by remember { mutableStateOf(false) }
+    var showPairDialog by remember { mutableStateOf(false) }
+
+    DisposableEffect(Unit) {
+        vm.startLanDiscovery()
+        onDispose { vm.stopLanDiscovery() }
+    }
+
+    LazyColumn(
+        modifier = modifier
+            .fillMaxSize()
+            .background(CalTokens.Canvas)
+            .padding(horizontal = CalTokens.Gutter),
+        verticalArrangement = Arrangement.spacedBy(CalTokens.SectionGap)
+    ) {
+        item { Spacer(Modifier.height(4.dp)) }
+
+        item {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("设备连接", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = CalTokens.Ink)
+                    Text("默认控制本机，也可无线连接同一 Wi-Fi 下的其他安卓设备", fontSize = 13.sp, color = CalTokens.Ink3)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CalSecondaryButton(text = "无线配对", onClick = { showPairDialog = true })
+                    CalPillPrimaryButton(text = "输入 IP", height = 38.dp, onClick = { showAddDialog = true })
+                }
+            }
+        }
+
+        // 本机 + 已保存设备统一放入 1.dp hairline 细线表
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                CalSectionHeader(title = "已添加设备 (${1 + state.savedDevices.size})")
+                CalTableFrame {
+                    val localActive = state.activeBackendId == "local"
+                    CalTableRow(
+                        title = "本机",
+                        subtitle = if (state.shizukuRunning) "服务已就绪" else "等待启动服务",
+                        onClick = { vm.selectLocalDevice() },
+                        showBottomDivider = state.savedDevices.isNotEmpty(),
+                        leading = {
+                            CalLiveDot(color = if (state.shizukuRunning) CalTokens.Live else CalTokens.Ink4, size = 6.dp)
+                        },
+                        trailing = {
+                            if (localActive) CalBadge("当前") else CalSecondaryButton(text = "切换", height = 32.dp, onClick = { vm.selectLocalDevice() })
+                        }
+                    )
+
+                    state.savedDevices.forEachIndexed { idx, dev ->
+                        val isActive = state.activeBackendId == dev.id
+                        CalTableRow(
+                            title = dev.name,
+                            subtitle = "${dev.host}:${dev.port}",
+                            onClick = { vm.connectSavedDevice(dev) },
+                            showBottomDivider = idx < state.savedDevices.lastIndex,
+                            leading = {
+                                CalLiveDot(color = if (isActive) CalTokens.Live else CalTokens.CellStrong, size = 6.dp)
+                            },
+                            trailing = {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    if (isActive) {
+                                        CalBadge("当前")
+                                    } else {
+                                        CalSecondaryButton(text = "连接", height = 32.dp, onClick = { vm.connectSavedDevice(dev) })
+                                    }
+                                    CalDangerOutlineButton(text = "删除", height = 32.dp, onClick = { vm.deleteSavedDevice(dev) })
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+        }
+
+        // 局域网发现列表
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                CalSectionHeader(
+                    title = "附近的设备 (${state.discoveredServices.size})",
+                    trailing = {
+                        CalSecondaryButton(text = "重新扫描", height = 32.dp, onClick = { vm.startLanDiscovery() })
+                    }
+                )
+                CalTableFrame {
+                    if (state.discoveredServices.isEmpty()) {
+                        Box(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 24.dp, horizontal = 16.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("打开另一台设备的「无线调试」后会自动出现在这里", fontSize = 13.5.sp, color = CalTokens.Ink3)
+                        }
+                    } else {
+                        state.discoveredServices.forEachIndexed { idx, svc ->
+                            CalTableRow(
+                                title = if (svc.isLocalDevice) "${svc.serviceName}（本机）" else svc.serviceName,
+                                subtitle = "${svc.host}:${svc.port}",
+                                showBottomDivider = idx < state.discoveredServices.lastIndex,
+                                trailing = {
+                                    CalSecondaryButton(
+                                        text = "连接",
+                                        height = 32.dp,
+                                        onClick = { vm.saveAndConnectDevice(svc.serviceName.take(24), svc.host, svc.port) }
+                                    )
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        item { Spacer(Modifier.height(24.dp)) }
+    }
+
+    if (showAddDialog) {
+        var name by remember { mutableStateOf("") }
+        var host by remember { mutableStateOf("") }
+        var port by remember { mutableStateOf("5555") }
+        AlertDialog(
+            containerColor = CalTokens.Canvas,
+            shape = RoundedCornerShape(CalTokens.RadiusCard),
+            onDismissRequest = { showAddDialog = false },
+            title = { Text("输入 IP 连接设备", fontWeight = FontWeight.Bold, color = CalTokens.Ink) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("备注名称（可选）") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("IP 地址") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = port, onValueChange = { port = it }, label = { Text("端口（默认 5555）") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), modifier = Modifier.fillMaxWidth())
+                }
+            },
+            confirmButton = {
+                CalPillPrimaryButton(
+                    text = "连接并保存",
+                    height = 40.dp,
+                    onClick = {
+                        val p = port.toIntOrNull() ?: 5555
+                        if (host.isNotBlank()) {
+                            vm.saveAndConnectDevice(name, host, p)
+                            showAddDialog = false
+                        }
+                    }
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddDialog = false }) { Text("取消", color = CalTokens.Ink2) }
+            }
+        )
+    }
+
+    if (showPairDialog) {
+        var name by remember { mutableStateOf("") }
+        var host by remember { mutableStateOf("") }
+        var pairPort by remember { mutableStateOf("") }
+        var code by remember { mutableStateOf("") }
+        var connectPort by remember { mutableStateOf("") }
+        AlertDialog(
+            containerColor = CalTokens.Canvas,
+            shape = RoundedCornerShape(CalTokens.RadiusCard),
+            onDismissRequest = { showPairDialog = false },
+            title = { Text("无线调试配对", fontWeight = FontWeight.Bold, color = CalTokens.Ink) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("设备名称") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = host, onValueChange = { host = it }, label = { Text("IP 地址") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = pairPort, onValueChange = { pairPort = it }, label = { Text("配对端口") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = code, onValueChange = { code = it }, label = { Text("6 位配对码") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = connectPort, onValueChange = { connectPort = it }, label = { Text("连接端口（可选）") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), modifier = Modifier.fillMaxWidth())
+                }
+            },
+            confirmButton = {
+                CalPillPrimaryButton(
+                    text = "开始配对",
+                    height = 40.dp,
+                    onClick = {
+                        val pp = pairPort.toIntOrNull() ?: return@CalPillPrimaryButton
+                        if (host.isNotBlank() && code.isNotBlank()) {
+                            vm.pairAndSaveDevice(name, host.trim(), pp, code.trim(), connectPort.toIntOrNull())
+                            showPairDialog = false
+                        }
+                    }
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { showPairDialog = false }) { Text("取消", color = CalTokens.Ink2) }
+            }
+        )
+    }
+}

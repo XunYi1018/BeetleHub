@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="shortcut_activate_5555"
+        android:enabled="true"
+        android:icon="@drawable/ic_system_icon"
+        android:shortcutShortLabel="@string/shortcut_activate_5555_short"
+        android:shortcutLongLabel="@string/shortcut_activate_5555_long">
+        <intent
+            android:action="moe.shizuku.manager.ACTION_ACTIVATE_5555"
+            android:targetPackage="moe.shizuku.privileged.api"
+            android:targetClass="moe.shizuku.manager.MainActivity" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="shortcut_wireless_pair"
+        android:enabled="true"
+        android:icon="@drawable/ic_system_icon"
+        android:shortcutShortLabel="@string/shortcut_wireless_pair_short"
+        android:shortcutLongLabel="@string/shortcut_wireless_pair_long">
+        <intent
+            android:action="moe.shizuku.manager.ACTION_WIRELESS_PAIR"
+            android:targetPackage="moe.shizuku.privileged.api"
+            android:targetClass="moe.shizuku.manager.MainActivity" />
+    </shortcut>
+
+    <shortcut
+        android:shortcutId="shortcut_open_wireless"
+        android:enabled="true"
+        android:icon="@drawable/ic_system_icon"
+        android:shortcutShortLabel="@string/shortcut_open_wireless_short"
+        android:shortcutLongLabel="@string/shortcut_open_wireless_long">
+        <intent
+            android:action="moe.shizuku.manager.ACTION_OPEN_WIRELESS_DEBUG"
+            android:targetPackage="moe.shizuku.privileged.api"
+            android:targetClass="moe.shizuku.manager.MainActivity" />
+    </shortcut>
+</shortcuts>
