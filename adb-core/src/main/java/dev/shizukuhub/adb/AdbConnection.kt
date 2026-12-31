@@ -9,6 +9,7 @@ import moe.shizuku.manager.adb.AdbException
 import moe.shizuku.manager.adb.AdbKey
 import moe.shizuku.manager.adb.AdbMessage
 import moe.shizuku.manager.adb.AdbProtocol
+import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.InputStream
 import java.nio.ByteBuffer
@@ -172,14 +173,27 @@ class AdbConnection(
     }
 
     fun execCommand(command: String, timeoutMs: Long = 30_000): String {
-        val sb = StringBuilder()
+        val maxBytes = 2 * 1024 * 1024
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs.coerceAtLeast(1L))
+        val out = ByteArrayOutputStream()
+        var truncated = false
         openStream("shell:$command", timeoutMs).use { stream ->
             while (true) {
-                val chunk = stream.readChunkBlocking(timeoutMs) ?: break
-                sb.append(chunk.toString(Charsets.UTF_8))
+                val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+                if (remainingMs <= 0L) throw AdbException("命令执行超时")
+                val chunk = stream.readChunkBlockingOrTimeout(remainingMs) ?: break
+                if (truncated) continue
+                val remain = maxBytes - out.size()
+                if (chunk.size <= remain) {
+                    out.write(chunk)
+                } else {
+                    if (remain > 0) out.write(chunk, 0, remain)
+                    truncated = true
+                }
             }
         }
-        return sb.toString()
+        val text = out.toString(Charsets.UTF_8.name())
+        return if (truncated) "$text\n[输出超过上限，已截断]" else text
     }
 
     fun openShellSession(): AdbShellSession {
@@ -360,6 +374,17 @@ class AdbStream internal constructor(
 
     fun readChunkBlocking(timeoutMs: Long = 30_000): ByteArray? {
         val item = incomingQueue.poll(timeoutMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS) ?: return null
+        return if (item === eofSentinel) {
+            incomingQueue.offer(eofSentinel)
+            null
+        } else {
+            item
+        }
+    }
+
+    internal fun readChunkBlockingOrTimeout(timeoutMs: Long): ByteArray? {
+        val item = incomingQueue.poll(timeoutMs.coerceAtLeast(0L), TimeUnit.MILLISECONDS)
+            ?: throw AdbException("命令执行超时")
         return if (item === eofSentinel) {
             incomingQueue.offer(eofSentinel)
             null

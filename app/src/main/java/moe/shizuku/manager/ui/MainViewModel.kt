@@ -10,6 +10,7 @@ import android.os.Build
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import dev.shizukuhub.backend.BackendKind
 import dev.shizukuhub.backend.DeviceBackend
 import dev.shizukuhub.backend.DeviceManager
 import dev.shizukuhub.backend.ShellSessionHandle
@@ -87,13 +88,14 @@ data class HubUiState(
     val savedDevices: List<SavedDevice> = emptyList(),
     val discoveredServices: List<DiscoveredAdbService> = emptyList(),
     val activeBackendId: String = "local",
-    val activeBackendName: String = "本机 / Shizuku",
+    val activeBackendName: String = DeviceManager.getLocalBackend().name,
     val terminalLines: List<String> = emptyList(),
     val terminalConnected: Boolean = false,
     val commandHistory: List<String> = emptyList(),
     val scripts: List<QuickScript> = emptyList(),
     val apps: List<AppSummary> = emptyList(),
     val appsLoading: Boolean = false,
+    val appsError: String? = null,
     val selectedAppDetail: AppDetail? = null,
     val appDetailLoading: Boolean = false,
     val busyMessage: String? = null
@@ -148,7 +150,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 _state.update {
                     it.copy(
                         target = backend, activeBackendId = backend.id, activeBackendName = backend.name,
-                        apps = emptyList(), selectedAppDetail = null, appDetailLoading = false, appsLoading = false,
+                        apps = emptyList(), selectedAppDetail = null, appDetailLoading = false, appsLoading = false, appsError = null,
                         commandHistory = emptyList(), terminalConnected = false, terminalLines = emptyList()
                     )
                 }
@@ -253,7 +255,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (!running && _state.value.shizukuRunning && _state.value.activeBackendId == "local") {
             loadAppsJob?.cancel()
             appDetailJob?.cancel()
-            _state.update { it.copy(apps = emptyList(), selectedAppDetail = null, appDetailLoading = false, appsLoading = false) }
+            _state.update { it.copy(apps = emptyList(), selectedAppDetail = null, appDetailLoading = false, appsLoading = false, appsError = null) }
             viewModelScope.launch(Dispatchers.IO) { resetTerminalSession() }
         }
         _state.update {
@@ -705,31 +707,32 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val backend = _state.value.target
         loadAppsJob?.cancel()
         loadAppsJob = viewModelScope.launch(Dispatchers.IO) {
-            _state.update { it.copy(appsLoading = true) }
-            val targetBackendId = backend.id
+            _state.update { it.copy(appsLoading = true, appsError = null) }
             try {
                 val rawList = backend.privilegedOps()
                     .listApps(includeSystem = includeSystem)
                     .distinctBy { it.packageName }
-                val finalList = if (targetBackendId == "local") {
+                val finalList = if (backend.kind != BackendKind.REMOTE_WIFI) {
                     enrichLocalApps(getApplication(), rawList)
                 } else {
                     rawList
                 }
                 ensureActive()
                 if (DeviceManager.activeBackend.value === backend) {
-                    _state.update { it.copy(apps = finalList, appsLoading = false) }
+                    _state.update { it.copy(apps = finalList, appsLoading = false, appsError = null) }
                 }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Throwable) {
                 ensureActive()
                 if (DeviceManager.activeBackend.value === backend) {
+                    val errMsg = e.message?.takeIf { it.isNotBlank() } ?: "加载失败"
                     _state.update { st ->
                         st.copy(
                             apps = emptyList(),
                             appsLoading = false,
-                            statusBanner = "加载应用失败: ${e.message}"
+                            appsError = errMsg,
+                            statusBanner = "加载应用失败: $errMsg"
                         )
                     }
                 }
@@ -742,14 +745,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         appDetailJob?.cancel()
         appDetailJob = viewModelScope.launch(Dispatchers.IO) {
             _state.update { it.copy(appDetailLoading = true) }
-            val targetBackendId = backend.id
             try {
                 val rawDetail = backend.privilegedOps().getAppDetail(packageName)
                 val deduped = rawDetail?.copy(
                     components = rawDetail.components.distinctBy { "${it.kind}:${it.name}" },
                     appOps = rawDetail.appOps.distinctBy { it.opName }
                 )
-                val detail = if (deduped != null && targetBackendId == "local") {
+                val detail = if (deduped != null && backend.kind != BackendKind.REMOTE_WIFI) {
                     enrichLocalDetail(getApplication(), deduped)
                 } else {
                     deduped
@@ -856,8 +858,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val target = "/sdcard/Download/${safeName}_${app.versionCode}.apk"
             val qSrc = ShellFallbackPrivilegedOps.shellQuote(app.sourceDir)
             val qDst = ShellFallbackPrivilegedOps.shellQuote(target)
-            val out = backend.exec("cp $qSrc $qDst && ls -lh $qDst")
-            _state.update { it.copy(statusBanner = "提取结果: ${out.trim().take(120)}") }
+            val out = backend.exec("mkdir -p /sdcard/Download && cp $qSrc $qDst && ls -lh $qDst")
+            val trimmed = out.trim()
+            val failed = trimmed.startsWith("错误：") ||
+                trimmed.contains("No such file", ignoreCase = true) ||
+                trimmed.contains("Permission denied", ignoreCase = true) ||
+                trimmed.contains("cannot create", ignoreCase = true)
+            _state.update {
+                it.copy(
+                    statusBanner = if (failed) {
+                        "提取失败: ${trimmed.take(120)}"
+                    } else {
+                        "已导出到 $target"
+                    }
+                )
+            }
         }
     }
 

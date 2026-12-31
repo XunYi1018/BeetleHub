@@ -18,7 +18,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CheckboxDefaults
@@ -201,6 +203,45 @@ fun AppManagerTab(
             if (state.appsLoading) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(color = CalTokens.Brand, strokeWidth = 2.dp)
+                }
+            } else if (filtered.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(bottom = bottomPadding + 20.dp)
+                        .liquidGlass(RoundedCornerShape(CalTokens.RadiusCard), strong = false, borderWidth = 1.dp)
+                        .padding(24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        val hasError = state.apps.isEmpty() && state.appsError != null
+                        val emptyTitle = when {
+                            hasError -> "加载应用列表失败"
+                            query.isNotBlank() -> "未找到匹配的应用"
+                            filter == 3 -> "当前没有已冻结的应用"
+                            filter == 0 -> "当前没有第三方用户应用"
+                            else -> "未获取到应用列表"
+                        }
+                        val emptyDesc = when {
+                            hasError -> state.appsError.orEmpty()
+                            query.isNotBlank() -> "请尝试更换关键词或切换上方分类"
+                            filter == 3 -> "冻结应用后会显示在这里"
+                            filter == 0 -> "可切换到「全部」或「系统」查看预装应用"
+                            else -> "请确认连接可用后点击下方按钮重试"
+                        }
+                        Text(emptyTitle, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = CalTokens.Ink)
+                        Text(emptyDesc, fontSize = 13.sp, color = if (hasError) CalTokens.Danger else CalTokens.Ink3)
+                        if (hasError || state.apps.isEmpty()) {
+                            CalSecondaryButton(
+                                text = if (hasError) "重新加载" else "刷新",
+                                height = 34.dp,
+                                onClick = { vm.loadApps(includeSystem = true) }
+                            )
+                        }
+                    }
                 }
             } else {
                 LazyColumn(
@@ -442,121 +483,150 @@ private fun AppDetailContent(
 
         when (tab) {
             0 -> {
-                CalTableFrame {
-                    CalTableRow(
-                        title = if (app.isEnabled) "冻结应用" else "解冻应用",
-                        subtitle = if (app.isEnabled) {
-                            if (isCorePkg) "警告：核心系统/自身组件，冻结可能导致异常" else "停用应用但保留数据"
-                        } else {
-                            "恢复应用正常使用"
-                        },
-                        showBottomDivider = true,
-                        trailing = {
-                            CalSecondaryButton(
-                                text = if (app.isEnabled) "冻结" else "解冻",
-                                height = 32.dp,
-                                onClick = {
-                                    if (app.isEnabled && isCorePkg) pendingAction = "freeze_core"
-                                    else vm.setAppEnabled(target, app.packageName, !app.isEnabled)
-                                }
-                            )
-                        }
-                    )
-                    CalTableRow(
-                        title = "强行停止",
-                        subtitle = "立即结束后台进程",
-                        showBottomDivider = true,
-                        trailing = {
-                            CalSecondaryButton(text = "强停", height = 32.dp, onClick = { vm.forceStopApp(target, app.packageName) })
-                        }
-                    )
-                    CalTableRow(
-                        title = "清除数据",
-                        subtitle = "清空应用缓存与本地数据（不可恢复）",
-                        showBottomDivider = true,
-                        trailing = {
-                            CalSecondaryButton(text = "清除", height = 32.dp, onClick = { pendingAction = "clear" })
-                        }
-                    )
-                    CalTableRow(
-                        title = "提取安装包",
-                        subtitle = "导出安装包到下载目录",
-                        showBottomDivider = true,
-                        trailing = {
-                            CalSecondaryButton(text = "提取 APK", height = 32.dp, onClick = { vm.extractApk(target, app) })
-                        }
-                    )
-                    CalTableRow(
-                        title = "卸载应用",
-                        subtitle = if (isCorePkg) "高危：自身或核心系统组件" else "从设备移除此应用",
-                        trailing = {
-                            CalDangerOutlineButton(text = "卸载", height = 32.dp, onClick = { pendingAction = "uninstall" })
-                        }
-                    )
-                }
-            }
-            1 -> {
-                LazyColumn(
+                Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .liquidGlass(RoundedCornerShape(CalTokens.RadiusCard), strong = false, borderWidth = 1.dp)
+                        .verticalScroll(rememberScrollState())
+                        .padding(bottom = 16.dp)
                 ) {
-                    itemsIndexed(uniqueComponents, key = { _, it -> "${it.kind}:${it.name}" }) { idx, comp ->
-                        val kindLabel = when (comp.kind) {
-                            ComponentKind.ACTIVITY -> "ACT"
-                            ComponentKind.SERVICE -> "SVC"
-                            ComponentKind.RECEIVER -> "RCV"
-                            ComponentKind.PROVIDER -> "PRV"
-                        }
+                    CalTableFrame {
                         CalTableRow(
-                            title = comp.shortName,
-                            slug = "[$kindLabel]",
-                            subtitle = comp.name,
-                            showBottomDivider = idx < uniqueComponents.lastIndex,
+                            title = if (app.isEnabled) "冻结应用" else "解冻应用",
+                            subtitle = if (app.isEnabled) {
+                                if (isCorePkg) "警告：核心系统/自身组件，冻结可能导致异常" else "停用应用但保留数据"
+                            } else {
+                                "恢复应用正常使用"
+                            },
+                            showBottomDivider = true,
                             trailing = {
-                                CalSwitch(
-                                    checked = comp.enabled,
-                                    onCheckedChange = { vm.toggleComponent(target, app.packageName, comp.name, it) }
+                                CalSecondaryButton(
+                                    text = if (app.isEnabled) "冻结" else "解冻",
+                                    height = 32.dp,
+                                    onClick = {
+                                        if (app.isEnabled && isCorePkg) pendingAction = "freeze_core"
+                                        else vm.setAppEnabled(target, app.packageName, !app.isEnabled)
+                                    }
                                 )
+                            }
+                        )
+                        CalTableRow(
+                            title = "强行停止",
+                            subtitle = "立即结束后台进程",
+                            showBottomDivider = true,
+                            trailing = {
+                                CalSecondaryButton(text = "强停", height = 32.dp, onClick = { vm.forceStopApp(target, app.packageName) })
+                            }
+                        )
+                        CalTableRow(
+                            title = "清除数据",
+                            subtitle = "清空应用缓存与本地数据（不可恢复）",
+                            showBottomDivider = true,
+                            trailing = {
+                                CalSecondaryButton(text = "清除", height = 32.dp, onClick = { pendingAction = "clear" })
+                            }
+                        )
+                        CalTableRow(
+                            title = "提取安装包",
+                            subtitle = "导出主 APK 到下载目录（分包应用仅含主包）",
+                            showBottomDivider = true,
+                            trailing = {
+                                CalSecondaryButton(text = "提取 APK", height = 32.dp, onClick = { vm.extractApk(target, app) })
+                            }
+                        )
+                        CalTableRow(
+                            title = "卸载应用",
+                            subtitle = if (isCorePkg) "高危：自身或核心系统组件" else "从设备移除此应用",
+                            trailing = {
+                                CalDangerOutlineButton(text = "卸载", height = 32.dp, onClick = { pendingAction = "uninstall" })
                             }
                         )
                     }
                 }
             }
+            1 -> {
+                if (uniqueComponents.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .liquidGlass(RoundedCornerShape(CalTokens.RadiusCard), strong = false, borderWidth = 1.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("此应用未声明组件", fontSize = 13.5.sp, color = CalTokens.Ink3)
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .liquidGlass(RoundedCornerShape(CalTokens.RadiusCard), strong = false, borderWidth = 1.dp)
+                    ) {
+                        itemsIndexed(uniqueComponents, key = { _, it -> "${it.kind}:${it.name}" }) { idx, comp ->
+                            val kindLabel = when (comp.kind) {
+                                ComponentKind.ACTIVITY -> "ACT"
+                                ComponentKind.SERVICE -> "SVC"
+                                ComponentKind.RECEIVER -> "RCV"
+                                ComponentKind.PROVIDER -> "PRV"
+                            }
+                            CalTableRow(
+                                title = comp.shortName,
+                                slug = "[$kindLabel]",
+                                subtitle = comp.name,
+                                showBottomDivider = idx < uniqueComponents.lastIndex,
+                                trailing = {
+                                    CalSwitch(
+                                        checked = comp.enabled,
+                                        onCheckedChange = { vm.toggleComponent(target, app.packageName, comp.name, it) }
+                                    )
+                                }
+                            )
+                        }
+                    }
+                }
+            }
             2 -> {
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .liquidGlass(RoundedCornerShape(CalTokens.RadiusCard), strong = false, borderWidth = 1.dp)
-                ) {
-                    itemsIndexed(uniqueAppOps, key = { _, it -> it.opName }) { idx, op ->
-                        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp)) {
-                            Text(op.opName, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = CalTokens.Ink)
-                            Spacer(Modifier.height(6.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                listOf(AppOpMode.ALLOW, AppOpMode.IGNORE, AppOpMode.DENY, AppOpMode.DEFAULT).forEach { mode ->
-                                    val selected = op.mode == mode
-                                    Box(
-                                        contentAlignment = Alignment.Center,
-                                        modifier = Modifier
-                                            .height(28.dp)
-                                            .clip(RoundedCornerShape(CalTokens.RadiusCell))
-                                            .background(if (selected) CalTokens.Brand else CalTokens.Cell)
-                                            .clickable { vm.setAppOpMode(target, app.packageName, app.uid, op.opName, mode) }
-                                            .padding(horizontal = 10.dp)
-                                    ) {
-                                        Text(
-                                            text = mode.label,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Medium,
-                                            color = if (selected) CalTokens.OnBrand else CalTokens.Ink2
-                                        )
+                if (uniqueAppOps.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .liquidGlass(RoundedCornerShape(CalTokens.RadiusCard), strong = false, borderWidth = 1.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("暂无可管理的 AppOps 权限记录", fontSize = 13.5.sp, color = CalTokens.Ink3)
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .liquidGlass(RoundedCornerShape(CalTokens.RadiusCard), strong = false, borderWidth = 1.dp)
+                    ) {
+                        itemsIndexed(uniqueAppOps, key = { _, it -> it.opName }) { idx, op ->
+                            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp)) {
+                                Text(op.opName, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold, color = CalTokens.Ink)
+                                Spacer(Modifier.height(6.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    listOf(AppOpMode.ALLOW, AppOpMode.IGNORE, AppOpMode.DENY, AppOpMode.DEFAULT).forEach { mode ->
+                                        val selected = op.mode == mode
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier
+                                                .height(28.dp)
+                                                .clip(RoundedCornerShape(CalTokens.RadiusCell))
+                                                .background(if (selected) CalTokens.Brand else CalTokens.Cell)
+                                                .clickable { vm.setAppOpMode(target, app.packageName, app.uid, op.opName, mode) }
+                                                .padding(horizontal = 10.dp)
+                                        ) {
+                                            Text(
+                                                text = mode.label,
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = if (selected) CalTokens.OnBrand else CalTokens.Ink2
+                                            )
+                                        }
                                     }
                                 }
                             }
-                        }
-                        if (idx < uniqueAppOps.lastIndex) {
-                            HorizontalDivider(thickness = 1.dp, color = CalTokens.Hairline)
+                            if (idx < uniqueAppOps.lastIndex) {
+                                HorizontalDivider(thickness = 1.dp, color = CalTokens.Hairline)
+                            }
                         }
                     }
                 }

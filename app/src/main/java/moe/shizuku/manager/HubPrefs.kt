@@ -136,7 +136,7 @@ object HubPrefs {
             id = "builtin_start_shizuku",
             title = "帮远端设备激活 Shizuku",
             description = "在「设备」页切到其他设备后，一键拉起对方设备上的 Shizuku 服务",
-            command = "sh -c 'P=\$(pm path moe.shizuku.privileged.api | head -n1 | cut -d: -f2); D=\$(dirname \"\$P\"); find \"\$D/lib\" -name libshizuku.so | head -n1 | xargs -r sh -c \"exec \\\"\\\$0\\\"\"'",
+            command = "sh -c 'P=\$(pm path moe.shizuku.privileged.api | head -n1 | cut -d: -f2); if [ -z \"\$P\" ]; then echo \"未找到虫枢安装包\"; exit 1; fi; D=\$(dirname \"\$P\"); S=\$(find \"\$D/lib\" -name libshizuku.so 2>/dev/null | head -n1); if [ -z \"\$S\" ]; then echo \"未找到 libshizuku.so\"; exit 1; fi; \"\$S\" --apk=\"\$P\"'",
             builtIn = true
         ),
         QuickScript(

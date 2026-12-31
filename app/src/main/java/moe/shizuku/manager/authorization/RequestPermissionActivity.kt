@@ -18,6 +18,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import moe.shizuku.manager.HubPrefs
 import moe.shizuku.manager.ui.theme.CalBadge
 import moe.shizuku.manager.ui.theme.CalDangerOutlineButton
 import moe.shizuku.manager.ui.theme.CalPillPrimaryButton
@@ -71,7 +72,7 @@ class RequestPermissionActivity : ComponentActivity() {
         }.getOrDefault(requestPackageName)
 
         setContent {
-            ShizukuHubTheme {
+            ShizukuHubTheme(themeMode = HubPrefs.themeMode) {
                 Box(modifier = Modifier.fillMaxWidth().padding(20.dp)) {
                     CalTableFrame {
                         Column(
@@ -91,7 +92,7 @@ class RequestPermissionActivity : ComponentActivity() {
                                 color = CalTokens.Ink
                             )
                             Text(
-                                text = "/$requestPackageName 请求通过虫枢 Shizuku 调用系统级 API。你可以随时在首页「第三方应用授权」中撤回。",
+                                text = "/$requestPackageName 请求通过虫枢 Shizuku 调用系统级 API。你可以随时在首页「应用授权」中撤回。",
                                 fontSize = 13.5.sp,
                                 lineHeight = 20.sp,
                                 color = CalTokens.Ink3

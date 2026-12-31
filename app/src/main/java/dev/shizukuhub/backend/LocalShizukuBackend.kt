@@ -12,6 +12,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
+import rikka.shizuku.ShizukuRemoteProcess
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
@@ -20,6 +21,7 @@ import java.io.OutputStreamWriter
 import java.lang.reflect.InvocationTargetException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 private const val EXEC_TIMEOUT_SEC = 30L
 private const val PUSH_TIMEOUT_SEC = 120L
@@ -59,24 +61,36 @@ internal fun readStreamBounded(stream: InputStream, maxBytes: Int = MAX_EXEC_STR
 }
 
 internal fun runProcessWithTimeout(
-    proc: Process,
+    proc: ShizukuRemoteProcess,
     timeoutSec: Long = EXEC_TIMEOUT_SEC,
     maxBytes: Int = MAX_EXEC_STREAM_BYTES
 ): String {
-    var outText = ""
-    var errText = ""
+    val stdout = proc.inputStream
+    val stderr = proc.errorStream
+    val outRef = AtomicReference("")
+    val errRef = AtomicReference("")
+    val outErrRef = AtomicReference<Throwable?>(null)
     val outThread = Thread({
-        runCatching { outText = readStreamBounded(proc.inputStream, maxBytes) }
+        runCatching {
+            stdout.use { outRef.set(readStreamBounded(it, maxBytes)) }
+        }.onFailure {
+            outErrRef.set(it)
+        }
     }, "sh-stdout").apply { isDaemon = true; start() }
     val errThread = Thread({
-        runCatching { errText = readStreamBounded(proc.errorStream, maxBytes) }
+        runCatching {
+            stderr.use { errRef.set(readStreamBounded(it, maxBytes)) }
+        }
     }, "sh-stderr").apply { isDaemon = true; start() }
 
     val finished = try {
-        proc.waitFor(timeoutSec, TimeUnit.SECONDS)
+        // 让服务端等待。Process 默认实现轮询 exitValue，跨 Binder 无法保留进程未退出时的异常类型。
+        proc.waitForTimeout(timeoutSec, TimeUnit.SECONDS)
     } catch (e: InterruptedException) {
         Thread.currentThread().interrupt()
         runCatching { proc.destroyForcibly() }
+        runCatching { stdout.close() }
+        runCatching { stderr.close() }
         outThread.join(300)
         errThread.join(300)
         return "错误：命令执行被中断"
@@ -84,15 +98,21 @@ internal fun runProcessWithTimeout(
 
     if (!finished) {
         runCatching { proc.destroyForcibly() }
-        runCatching { proc.inputStream.close() }
-        runCatching { proc.errorStream.close() }
+        runCatching { stdout.close() }
+        runCatching { stderr.close() }
         outThread.join(500)
         errThread.join(500)
         return "错误：命令执行超时 (${timeoutSec}s)"
     }
 
-    outThread.join(1_000)
-    errThread.join(1_000)
+    outThread.join(3_000)
+    errThread.join(3_000)
+    val outText = outRef.get()
+    val errText = errRef.get()
+    val outError = outErrRef.get()
+    if (outText.isBlank() && errText.isBlank() && outError != null) {
+        return "错误：读取输出失败: ${outError.message ?: outError.javaClass.simpleName}"
+    }
     return if (errText.isNotBlank() && outText.isBlank()) errText
     else if (errText.isNotBlank()) "$outText\n$errText"
     else outText
@@ -139,7 +159,7 @@ class LocalShizukuBackend : DeviceBackend {
                 out.write(bytes)
                 out.flush()
             }
-            if (!proc.waitFor(PUSH_TIMEOUT_SEC, TimeUnit.SECONDS)) {
+            if (!proc.waitForTimeout(PUSH_TIMEOUT_SEC, TimeUnit.SECONDS)) {
                 runCatching { proc.destroyForcibly() }
                 return false
             }
@@ -163,7 +183,7 @@ class LocalShizukuBackend : DeviceBackend {
                     out.flush()
                 }
             }
-            if (!proc.waitFor(PUSH_TIMEOUT_SEC, TimeUnit.SECONDS)) {
+            if (!proc.waitForTimeout(PUSH_TIMEOUT_SEC, TimeUnit.SECONDS)) {
                 runCatching { proc.destroyForcibly() }
                 return false
             }

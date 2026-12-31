@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -91,6 +92,7 @@ fun TerminalTab(
         Column(
             modifier = mod
                 .fillMaxHeight()
+                .imePadding()
                 .padding(horizontal = if (isWide) CalTokens.Gutter else 16.dp)
                 .padding(top = 12.dp, bottom = bottomPadding + 10.dp)
         ) {
@@ -114,8 +116,13 @@ fun TerminalTab(
                         text = "复制",
                         height = 30.dp,
                         onClick = {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("terminal", state.terminalLines.joinToString("\n")))
+                            if (state.terminalLines.isEmpty()) {
+                                vm.showBanner("暂无可复制的输出")
+                            } else {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cm.setPrimaryClip(ClipData.newPlainText("terminal", state.terminalLines.joinToString("\n")))
+                                vm.showBanner("已复制终端输出")
+                            }
                         }
                     )
                     CalSecondaryButton(text = "清屏", height = 30.dp, onClick = { vm.clearTerminal() })
@@ -154,7 +161,7 @@ fun TerminalTab(
                 TerminalKeyCell("Ctrl+C") { vm.sendCtrlC() }
                 TerminalKeyCell("↑历史") {
                     if (state.commandHistory.isNotEmpty()) {
-                        historyIdx = (historyIdx + 1).coerceAtMost(state.commandHistory.lastIndex)
+                        historyIdx = (historyIdx + 1) % state.commandHistory.size
                         input = state.commandHistory[historyIdx]
                     }
                 }
@@ -268,6 +275,7 @@ fun TerminalTab(
         var title by remember { mutableStateOf("") }
         var desc by remember { mutableStateOf("") }
         var cmd by remember { mutableStateOf("") }
+        var errorText by remember { mutableStateOf<String?>(null) }
         AlertDialog(
             containerColor = CalTokens.GlassSurfaceStrong,
             shape = RoundedCornerShape(CalTokens.RadiusSheet),
@@ -275,9 +283,12 @@ fun TerminalTab(
             title = { Text("新建自定义脚本", fontWeight = FontWeight.Bold, color = CalTokens.Ink) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = title, onValueChange = { title = it }, label = { Text("脚本名称") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), colors = calOutlinedTextFieldColors(), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = title, onValueChange = { title = it; errorText = null }, label = { Text("脚本名称") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), colors = calOutlinedTextFieldColors(), modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(value = desc, onValueChange = { desc = it }, label = { Text("说明（可选）") }, singleLine = true, shape = RoundedCornerShape(CalTokens.RadiusCell), colors = calOutlinedTextFieldColors(), modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = cmd, onValueChange = { cmd = it }, label = { Text("Shell 命令") }, minLines = 2, shape = RoundedCornerShape(CalTokens.RadiusCell), colors = calOutlinedTextFieldColors(), modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = cmd, onValueChange = { cmd = it; errorText = null }, label = { Text("Shell 命令") }, minLines = 2, shape = RoundedCornerShape(CalTokens.RadiusCell), colors = calOutlinedTextFieldColors(), modifier = Modifier.fillMaxWidth())
+                    if (errorText != null) {
+                        Text(errorText.orEmpty(), fontSize = 12.5.sp, color = CalTokens.Danger)
+                    }
                 }
             },
             confirmButton = {
@@ -285,9 +296,13 @@ fun TerminalTab(
                     text = "保存",
                     height = 40.dp,
                     onClick = {
-                        if (title.isNotBlank() && cmd.isNotBlank()) {
-                            vm.addCustomScript(title, desc, cmd)
-                            showAddScript = false
+                        when {
+                            title.isBlank() -> errorText = "请输入脚本名称"
+                            cmd.isBlank() -> errorText = "请输入 Shell 命令"
+                            else -> {
+                                vm.addCustomScript(title, desc, cmd)
+                                showAddScript = false
+                            }
                         }
                     }
                 )

@@ -66,6 +66,16 @@ class PrivilegedCoreTest {
     }
 
     @Test
+    fun listApps_reportsShellFailuresButAllowsEmptyUserList() {
+        val broken = ShellFallbackPrivilegedOps { "错误：命令执行超时" }
+        val failure = runCatching { broken.listApps(true, 0) }.exceptionOrNull()
+        check(failure is IllegalStateException && failure.message!!.contains("超时"))
+        val empty = ShellFallbackPrivilegedOps { "" }
+        check(empty.listApps(false, 0).isEmpty())
+        check(runCatching { empty.listApps(true, 0) }.isFailure)
+    }
+
+    @Test
     fun shellQuote_escapesSingleQuotesAndSpecialChars() {
         assertEquals("'com.example.app'", ShellFallbackPrivilegedOps.shellQuote("com.example.app"))
         assertEquals("'a'\"'\"'b; rm -rf /'", ShellFallbackPrivilegedOps.shellQuote("a'b; rm -rf /"))
@@ -168,5 +178,43 @@ class PrivilegedCoreTest {
             if (cmd.startsWith("dumpsys")) "Activity Resolver Table:\n test.fake/.MainActivity\nPackages:\n  User 0:\n    disabledComponents:\n      test.fake.MainActivity\n" else ""
         }
         org.junit.Assert.assertFalse("disabled shown as enabled",ops.getAppDetail("test.fake",0)!!.components.single().enabled)
+    }
+
+    @Test
+    fun listApps_rejectsDisabledAndSystemErrorOutputs() {
+        val disabledFail = ShellFallbackPrivilegedOps { cmd ->
+            if (cmd.contains("-d")) "错误：命令执行超时 (30s)" else "package:/data/app/a/base.apk=com.a"
+        }
+        assertTrue(runCatching { disabledFail.listApps(true, 0) }.isFailure)
+
+        val systemFail = ShellFallbackPrivilegedOps { cmd ->
+            when {
+                cmd.contains("-s") -> "错误：Shizuku 服务未启动"
+                cmd.contains("-d") -> ""
+                else -> "package:/data/app/a/base.apk=com.a"
+            }
+        }
+        assertTrue(runCatching { systemFail.listApps(true, 0) }.isFailure)
+    }
+
+    @Test
+    fun getAppDetail_rejectsShellErrorOutput() {
+        val ops = ShellFallbackPrivilegedOps { "错误：读取输出失败" }
+        assertTrue(runCatching { ops.getAppDetail("com.example.app", 0) }.isFailure)
+    }
+
+    @Test
+    fun parseComponentsFromDump_handlesCrossPackageDisabledComponent() {
+        val dump = """
+            Activity Resolver Table:
+              moe.shizuku.privileged.api/moe.shizuku.manager.MainActivity filter abc
+            Packages:
+              User 0:
+                disabledComponents:
+                  moe.shizuku.manager.MainActivity
+        """.trimIndent()
+        val components = ShellFallbackPrivilegedOps.parseComponentsFromDump("moe.shizuku.privileged.api", dump, 0)
+        assertEquals(1, components.size)
+        assertFalse(components.single().enabled)
     }
 }

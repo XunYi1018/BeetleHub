@@ -237,4 +237,55 @@ class AdbProtocolTest {
             }
         }
     }
+
+    @Test(timeout = 4000)
+    fun execCommand_decodesSplitUtf8AndThrowsOnTimeout() {
+        val transport = FakeAdbTransport()
+        transport.incoming.offer(
+            AdbMessage(AdbProtocol.A_CNXN, AdbProtocol.A_VERSION, 65536, "device::ok")
+        )
+        AdbConnection(transport, allocateDummyAdbKey()).use { conn ->
+            conn.connect(timeoutMs = 2_000L)
+            val utf8 = "中文测试OK".toByteArray(Charsets.UTF_8)
+            val splitAt = 2 // 截断首个中文字符的 3 字节序列
+            val responder = kotlin.concurrent.thread(isDaemon = true) {
+                val deadline = System.currentTimeMillis() + 2_000L
+                while (System.currentTimeMillis() < deadline) {
+                    val openMsg = transport.outgoing.firstOrNull { it.command == AdbProtocol.A_OPEN }
+                    if (openMsg != null) {
+                        val localId = openMsg.arg0
+                        transport.incoming.offer(AdbMessage(AdbProtocol.A_OKAY, 10, localId, null as ByteArray?))
+                        transport.incoming.offer(AdbMessage(AdbProtocol.A_WRTE, 10, localId, utf8.copyOfRange(0, splitAt)))
+                        transport.incoming.offer(AdbMessage(AdbProtocol.A_WRTE, 10, localId, utf8.copyOfRange(splitAt, utf8.size)))
+                        transport.incoming.offer(AdbMessage(AdbProtocol.A_CLSE, 10, localId, null as ByteArray?))
+                        return@thread
+                    }
+                    Thread.sleep(10)
+                }
+            }
+            val result = conn.execCommand("echo test", timeoutMs = 2_000L)
+            responder.join(2_000L)
+            assertEquals("中文测试OK", result)
+
+            val hangResponder = kotlin.concurrent.thread(isDaemon = true) {
+                val deadline = System.currentTimeMillis() + 2_000L
+                while (System.currentTimeMillis() < deadline) {
+                    val openMsg = transport.outgoing.lastOrNull { it.command == AdbProtocol.A_OPEN }
+                    if (openMsg != null && openMsg.arg0 >= 2) {
+                        transport.incoming.offer(AdbMessage(AdbProtocol.A_OKAY, 11, openMsg.arg0, null as ByteArray?))
+                        return@thread
+                    }
+                    Thread.sleep(10)
+                }
+            }
+            try {
+                conn.execCommand("sleep 10", timeoutMs = 200L)
+                fail("Expected AdbException on command timeout")
+            } catch (e: AdbException) {
+                assertTrue(e.message.orEmpty().contains("超时"))
+            } finally {
+                hangResponder.join(1_000L)
+            }
+        }
+    }
 }

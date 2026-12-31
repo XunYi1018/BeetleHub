@@ -68,32 +68,47 @@ fun DevicesTab(
     ) {
 
         item {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("设备连接", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = CalTokens.Ink)
-                    Text("默认控制本机，也可无线连接同一 Wi-Fi 下的其他安卓设备", fontSize = 13.sp, color = CalTokens.Ink3)
+            if (isWide) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("设备连接", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = CalTokens.Ink)
+                        Text("默认控制本机，也可无线连接同一 Wi-Fi 下的其他安卓设备", fontSize = 13.sp, color = CalTokens.Ink3)
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CalSecondaryButton(text = "无线配对", onClick = { showPairDialog = true })
+                        CalPillPrimaryButton(text = "输入 IP", height = 38.dp, onClick = { showAddDialog = true })
+                    }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    CalSecondaryButton(text = "无线配对", onClick = { showPairDialog = true })
-                    CalPillPrimaryButton(text = "输入 IP", height = 38.dp, onClick = { showAddDialog = true })
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.fillMaxWidth()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("设备连接", fontSize = 26.sp, fontWeight = FontWeight.Bold, color = CalTokens.Ink)
+                        Text("默认控制本机，也可无线连接同一 Wi-Fi 下的其他安卓设备", fontSize = 13.sp, color = CalTokens.Ink3)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CalSecondaryButton(text = "无线配对", onClick = { showPairDialog = true })
+                        CalPillPrimaryButton(text = "输入 IP", height = 38.dp, onClick = { showAddDialog = true })
+                    }
                 }
             }
         }
 
         // 本机 + 已保存设备统一放入 1.dp hairline 细线表
         item {
+            val hasLocalAdb = state.activeBackendId == "local-adb"
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                CalSectionHeader(title = "已添加设备 (${1 + state.savedDevices.size})")
+                CalSectionHeader(title = "已添加设备 (${(if (hasLocalAdb) 2 else 1) + state.savedDevices.size})")
                 CalTableFrame {
                     val localActive = state.activeBackendId == "local"
                     CalTableRow(
                         title = "本机 Shizuku",
                         subtitle = if (state.shizukuRunning) "服务已就绪" else "等待启动服务",
                         onClick = { vm.selectLocalDevice() },
-                        showBottomDivider = state.savedDevices.isNotEmpty(),
+                        showBottomDivider = hasLocalAdb || state.savedDevices.isNotEmpty(),
                         leading = {
                             CalLiveDot(color = if (state.shizukuRunning) CalTokens.Live else CalTokens.Ink4, size = 6.dp)
                         },
@@ -102,10 +117,21 @@ fun DevicesTab(
                         }
                     )
 
-                    if (state.activeBackendId == "local-adb") {
-                        CalTableRow(title = "本机 ADB", subtitle = "断开后回到 Shizuku", trailing = {
-                            CalSecondaryButton("断开", onClick = vm::selectLocalDevice)
-                        })
+                    if (hasLocalAdb) {
+                        CalTableRow(
+                            title = "本机 ADB",
+                            subtitle = "断开后回到 Shizuku",
+                            showBottomDivider = state.savedDevices.isNotEmpty(),
+                            leading = {
+                                CalLiveDot(color = CalTokens.Live, size = 6.dp)
+                            },
+                            trailing = {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    CalBadge("当前")
+                                    CalSecondaryButton("断开", height = 32.dp, onClick = vm::selectLocalDevice)
+                                }
+                            }
+                        )
                     }
                     state.savedDevices.forEachIndexed { idx, dev ->
                         val isActive = state.activeBackendId == dev.id
@@ -153,7 +179,8 @@ fun DevicesTab(
                     } else {
                         state.discoveredServices.forEachIndexed { idx, svc ->
                             CalTableRow(
-                                title = if (svc.isLocalDevice) "${svc.serviceName}（本机）" else svc.serviceName,
+                                title = svc.serviceName,
+                                slug = if (svc.isLocalDevice) "本机" else null,
                                 subtitle = "${svc.host}:${svc.port}",
                                 showBottomDivider = idx < state.discoveredServices.lastIndex,
                                 trailing = {

@@ -14,14 +14,26 @@ class ShellFallbackPrivilegedOps(
     override fun listApps(includeSystem: Boolean, userId: Int): List<AppSummary> {
         val flag = if (includeSystem) "-f -u" else "-f -u -3"
         val raw = exec("pm list packages $flag --user $userId")
-        val disabledSet = parsePackageNames(exec("pm list packages -d --user $userId"))
-        val systemSet = if (includeSystem) parsePackageNames(exec("pm list packages -s --user $userId")) else emptySet()
+        check(raw.lineSequence().any { it.trimStart().startsWith("package:") && it.contains('=') } || (!includeSystem && raw.isBlank())) {
+            raw.trim().take(180).ifBlank { "系统没有返回应用列表" }
+        }
+        val disabledRaw = exec("pm list packages -d --user $userId")
+        check(!disabledRaw.startsWith("错误：")) { disabledRaw.trim().take(180) }
+        val disabledSet = parsePackageNames(disabledRaw)
+        val systemSet = if (includeSystem) {
+            val systemRaw = exec("pm list packages -s --user $userId")
+            check(!systemRaw.startsWith("错误：")) { systemRaw.trim().take(180) }
+            parsePackageNames(systemRaw)
+        } else {
+            emptySet()
+        }
         return parsePackageListWithPaths(raw, disabledSet, systemSet)
     }
 
     override fun getAppDetail(packageName: String, userId: Int): AppDetail? {
         val quotedPkg = shellQuote(packageName)
         val dump = exec("dumpsys package $quotedPkg")
+        check(!dump.startsWith("错误：")) { dump.trim().take(180) }
         if (dump.isBlank() || dump.contains("Unable to find package")) return null
         val pathLine = exec("pm path --user $userId $quotedPkg").lineSequence()
             .firstOrNull { it.trim().startsWith("package:") }
@@ -34,8 +46,7 @@ class ShellFallbackPrivilegedOps(
             versionName = extractVersionName(dump),
             versionCode = extractVersionCode(dump),
             uid = extractUid(dump),
-            isSystem = dump.contains("FLAG_SYSTEM") || pathLine.startsWith("/system") ||
-                pathLine.startsWith("/product") || pathLine.startsWith("/vendor"),
+            isSystem = dump.contains("FLAG_SYSTEM") || isSystemApkPath(pathLine),
             isEnabled = !isDisabled,
             sourceDir = pathLine
         )
@@ -135,6 +146,19 @@ class ShellFallbackPrivilegedOps(
             "Exception"
         )
 
+        private val SYSTEM_PATH_PREFIXES = listOf(
+            "/system",
+            "/system_ext",
+            "/product",
+            "/vendor",
+            "/apex",
+            "/odm",
+            "/oem"
+        )
+
+        private fun isSystemApkPath(path: String): Boolean =
+            SYSTEM_PATH_PREFIXES.any { path.startsWith(it) }
+
         fun isShellCommandSuccess(output: String): Boolean =
             ERROR_MARKERS.none { marker -> output.contains(marker, ignoreCase = true) }
 
@@ -167,7 +191,7 @@ class ShellFallbackPrivilegedOps(
                         versionName = "",
                         versionCode = 0L,
                         uid = -1,
-                        isSystem = pkg in systemSet || path.startsWith("/system") || path.startsWith("/product") || path.startsWith("/vendor"),
+                        isSystem = pkg in systemSet || isSystemApkPath(path),
                         isEnabled = pkg !in disabledSet,
                         sourceDir = path
                     )
@@ -206,7 +230,7 @@ class ShellFallbackPrivilegedOps(
                         inDisabled = false
                     }
                     targetUser && item == "disabledComponents:" -> inDisabled = true
-                    inDisabled && (item.startsWith("$packageName.") || item.startsWith('.')) ->
+                    inDisabled && item.isNotEmpty() && !item.contains(' ') && !item.endsWith(':') ->
                         disabled += if (item.startsWith('.')) packageName + item else item
                     else -> inDisabled = false
                 }

@@ -179,6 +179,7 @@ private fun BeetleHubApp(vm: MainViewModel) {
         Icons.Outlined.Terminal
     )
     val backendChipText = if (state.activeBackendId == "local") "本机" else state.activeBackendName.take(10)
+    val targetConnected = if (state.activeBackendId == "local") state.shizukuRunning else state.target.isConnected
 
     Box(modifier = Modifier.fillMaxSize()) {
         // 全屏动态液态光影背景画布
@@ -325,7 +326,7 @@ private fun BeetleHubApp(vm: MainViewModel) {
                                 trailing = {
                                     CalSecondaryButton(
                                         text = backendChipText,
-                                        showLiveDot = state.shizukuRunning,
+                                        showLiveDot = targetConnected,
                                         height = 34.dp,
                                         onClick = { tabIndex = 2 }
                                     )
@@ -360,7 +361,7 @@ private fun BeetleHubApp(vm: MainViewModel) {
                                 if (tabIndex >= 1 && state.activeBackendId != "local") {
                                     CalSecondaryButton(
                                         text = backendChipText,
-                                        showLiveDot = state.shizukuRunning,
+                                        showLiveDot = targetConnected,
                                         height = 32.dp,
                                         onClick = { tabIndex = 2 }
                                     )

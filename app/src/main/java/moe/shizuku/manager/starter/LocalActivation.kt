@@ -103,7 +103,18 @@ object LocalActivation {
             val ready = launchAndVerify({ Shizuku.pingBinder() }, {
                 _progress.value = "ADB 已连接，正在启动 Shizuku"
                 val output = session.exec(Starter.internalCommand)
-                if (output.startsWith("错误：") && !Shizuku.pingBinder()) error(output.take(160))
+                if (!Shizuku.pingBinder()) {
+                    when {
+                        output.startsWith("错误：") -> error(output.take(160))
+                        output.contains("fatal:", ignoreCase = true) -> {
+                            val fatalLine = output.lineSequence()
+                                .firstOrNull { it.contains("fatal:", ignoreCase = true) }
+                                ?.trim()
+                                .orEmpty()
+                            error(fatalLine.ifBlank { output.trim() }.take(160))
+                        }
+                    }
+                }
                 _progress.value = "正在确认 Shizuku 服务"
             })
             if (!ready) return@exclusive false to "ADB 已连接，Shizuku 尚未就绪。请检查系统调试授权后重试。"

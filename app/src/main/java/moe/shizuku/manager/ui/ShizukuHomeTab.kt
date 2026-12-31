@@ -62,6 +62,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import moe.shizuku.manager.adb.AdbPairingService
 import moe.shizuku.manager.ui.theme.CalBadge
+import moe.shizuku.manager.ui.theme.CalDangerOutlineButton
 import moe.shizuku.manager.ui.theme.CalLiveDot
 import moe.shizuku.manager.ui.theme.CalPillPrimaryButton
 import moe.shizuku.manager.ui.theme.CalSecondaryButton
@@ -249,31 +250,83 @@ fun ShizukuHomeTab(
     }
 
     if (showStop) {
-        AlertDialog(onDismissRequest = { showStop = false }, title = { Text("停止 Shizuku？") },
-            text = { Text("依赖此服务的本机应用将暂时无法使用相关权限。") },
-            confirmButton = { TextButton(onClick = { showStop = false; vm.stopShizuku() }) { Text("停止") } },
-            dismissButton = { TextButton(onClick = { showStop = false }) { Text("取消") } })
+        AlertDialog(
+            containerColor = CalTokens.GlassSurfaceStrong,
+            shape = RoundedCornerShape(CalTokens.RadiusSheet),
+            onDismissRequest = { showStop = false },
+            title = { Text("停止 Shizuku？", fontWeight = FontWeight.Bold, color = CalTokens.Ink) },
+            text = { Text("依赖此服务的本机应用将暂时无法使用相关权限。", fontSize = 13.5.sp, color = CalTokens.Ink2) },
+            confirmButton = {
+                CalDangerOutlineButton(
+                    text = "停止",
+                    height = 38.dp,
+                    onClick = { showStop = false; vm.stopShizuku() }
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { showStop = false }) { Text("取消", color = CalTokens.Ink2) }
+            }
+        )
     }
     if (showConnection) {
         var port by remember { mutableStateOf("") }
         val valid = port.isEmpty() || (port.toIntOrNull() ?: 0) in 1..65535
-        AlertDialog(onDismissRequest = { showConnection = false }, title = { Text("连接本机 ADB") },
+        AlertDialog(
+            containerColor = CalTokens.GlassSurfaceStrong,
+            shape = RoundedCornerShape(CalTokens.RadiusSheet),
+            onDismissRequest = { showConnection = false },
+            title = { Text("连接本机 ADB", fontWeight = FontWeight.Bold, color = CalTokens.Ink) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text("已配对的设备可自动发现。手动连接时，请填写无线调试首页 IP 地址后的端口，配对弹窗中的端口仅用于配对。")
-                    OutlinedTextField(port, { port = it.filter(Char::isDigit).take(5) },
-                        label = { Text("连接端口，留空自动发现") }, singleLine = true, isError = !valid,
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                    Text(
+                        "已配对的设备可自动发现。手动连接时，请填写无线调试首页 IP 地址后的端口，配对弹窗中的端口仅用于配对。",
+                        fontSize = 13.sp,
+                        lineHeight = 19.sp,
+                        color = CalTokens.Ink2
+                    )
+                    OutlinedTextField(
+                        value = port,
+                        onValueChange = { port = it.filter(Char::isDigit).take(5) },
+                        label = { Text("连接端口，留空自动发现") },
+                        singleLine = true,
+                        isError = !valid,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        shape = RoundedCornerShape(CalTokens.RadiusCell),
+                        colors = calOutlinedTextFieldColors(),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (!valid) {
+                        Text("端口必须为 1–65535 之间的数字", fontSize = 12.5.sp, color = CalTokens.Danger)
+                    }
+                    if (!state.shizukuRunning) {
+                        CalPillPrimaryButton(
+                            text = "连接并启动 Shizuku",
+                            enabled = valid && free,
+                            height = 42.dp,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                showConnection = false
+                                vm.startWireless(port = port.toIntOrNull())
+                            }
+                        )
+                    }
                 }
             },
-            confirmButton = { TextButton(enabled = valid && free, onClick = {
-                showConnection = false
-                vm.startWireless(port = port.toIntOrNull(), toolsOnly = true)
-            }) { Text("仅连接 ADB") } },
-            dismissButton = { if (!state.shizukuRunning) TextButton(enabled = valid && free, onClick = {
-                showConnection = false
-                vm.startWireless(port = port.toIntOrNull())
-            }) { Text("连接并启动 Shizuku") } else TextButton(onClick = { showConnection = false }) { Text("取消") } })
+            confirmButton = {
+                CalSecondaryButton(
+                    text = "仅连接 ADB",
+                    enabled = valid && free,
+                    height = 38.dp,
+                    onClick = {
+                        showConnection = false
+                        vm.startWireless(port = port.toIntOrNull(), toolsOnly = true)
+                    }
+                )
+            },
+            dismissButton = {
+                TextButton(onClick = { showConnection = false }) { Text("取消", color = CalTokens.Ink2) }
+            }
+        )
     }
     if (showDirectPairDialog) {
         var portText by remember { mutableStateOf(state.discoveredPairingPort?.toString().orEmpty()) }
