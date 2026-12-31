@@ -52,7 +52,7 @@ class AdbConnection(
     val isConnected: Boolean
         get() = !closed.get() && transport.isOpen
 
-    fun connect(timeoutMs: Long = 15_000) {
+    fun connect(timeoutMs: Long = 15_000, requireTls: Boolean = false) {
         val handshakeTimeoutMs = timeoutMs.coerceIn(1_000L, 60_000L).toInt()
         try {
             transport.open()
@@ -62,6 +62,7 @@ class AdbConnection(
             )
 
             var msg = transport.readMessage()
+            if (requireTls && msg.command != AdbProtocol.A_STLS) throw AdbException("请使用无线调试的 TLS 连接端口")
             if (msg.command == AdbProtocol.A_STLS) {
                 if (!transport.supportsTlsUpgrade) {
                     throw AdbException("Peer requested A_STLS but transport ${transport.label} does not support TLS")
@@ -325,6 +326,7 @@ class AdbStream internal constructor(
             synchronized(writeLock) {
                 while (!writeReadyLatch.get() && !closed.get()) {
                     writeLock.wait(5_000)
+                    if (!writeReadyLatch.get() && !closed.get()) throw AdbException("等待写入确认超时")
                 }
                 if (closed.get()) throw AdbException("ADB stream closed")
                 writeReadyLatch.set(false)
@@ -347,7 +349,7 @@ class AdbStream internal constructor(
     }
 
     suspend fun readChunk(): ByteArray? = withContext(Dispatchers.IO) {
-        val item = incomingQueue.take()
+        val item = kotlinx.coroutines.runInterruptible { incomingQueue.take() }
         if (item === eofSentinel) {
             incomingQueue.offer(eofSentinel)
             null

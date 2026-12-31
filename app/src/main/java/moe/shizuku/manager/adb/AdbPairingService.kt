@@ -28,7 +28,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import moe.shizuku.manager.MainActivity
 import moe.shizuku.manager.R
-import moe.shizuku.manager.revive.AutoReviveController
+import moe.shizuku.manager.starter.LocalActivation
 import java.util.concurrent.atomic.AtomicBoolean
 
 private const val TAG = "AdbPairingService"
@@ -97,7 +97,7 @@ class AdbPairingService : Service() {
                     .orEmpty()
                     .filter { it.isDigit() }
                 val port = intent.getIntExtra(KEY_PORT, _discoveredPairingPort.value ?: -1)
-                if (port > 0 && code.length >= 4) {
+                if (port > 0 && code.length == 6) {
                     performPairing(port, code)
                     buildWorkingNotification(port)
                 } else {
@@ -186,39 +186,19 @@ class AdbPairingService : Service() {
         _pairingStatus.value = "正在配对 $port …"
         scope.launch {
             try {
-                val (ok, pairMsg) = AutoReviveController.pairLocalDirect(applicationContext, port, code)
-                val nm = getSystemService(NotificationManager::class.java)
-                if (ok) {
-                    stopSearch()
-                    _discoveredPairingPort.value = null
-                    _pairingStatus.value = "配对成功，正在拉起 Shizuku…"
-                    delay(400)
-                    // 配对完成后无线调试处于开启状态，即使尚未授予 WRITE_SECURE_SETTINGS 也直接探测连接并拉起
-                    val (started, startMsg) = AutoReviveController.reviveViaWirelessAdb(
-                        applicationContext,
-                        timeoutSec = 10L
-                    )
-                    _pairingStatus.value = startMsg
-                    nm.notify(
-                        NOTIFICATION_ID,
-                        baseNotificationBuilder()
-                            .setOngoing(false)
-                            .setContentTitle(if (started) "配对并启动成功" else "配对成功，等待启动")
-                            .setContentText(startMsg)
-                            .build()
-                    )
-                } else {
-                    _pairingStatus.value = pairMsg
-                    nm.notify(
-                        NOTIFICATION_ID,
-                        baseNotificationBuilder()
-                            .setOngoing(false)
-                            .setContentTitle("无线调试配对失败")
-                            .setContentText(pairMsg)
-                            .addAction(buildStopAction())
-                            .build()
-                    )
-                }
+                stopSearch()
+                _discoveredPairingPort.value = null
+                val (started, message) = LocalActivation.wireless(applicationContext, pairPort = port, code = code)
+                _pairingStatus.value = message
+                getSystemService(NotificationManager::class.java).notify(
+                    NOTIFICATION_ID,
+                    baseNotificationBuilder()
+                        .setOngoing(false)
+                        .setContentTitle(if (started) "Shizuku 已就绪" else "未完成启动")
+                        .setContentText(message)
+                        .setStyle(Notification.BigTextStyle().bigText(message))
+                        .build()
+                )
             } finally {
                 pairingInProgress.set(false)
                 stopForeground(STOP_FOREGROUND_DETACH)

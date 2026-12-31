@@ -96,6 +96,7 @@ import moe.shizuku.manager.ui.TerminalTab
 import moe.shizuku.manager.ui.theme.CalLiquidBackdrop
 import moe.shizuku.manager.ui.theme.CalLiveDot
 import moe.shizuku.manager.ui.theme.CalSecondaryButton
+import moe.shizuku.manager.ui.theme.CalPillPrimaryButton
 import moe.shizuku.manager.ui.theme.CalTokens
 import moe.shizuku.manager.ui.theme.ShizukuHubTheme
 import moe.shizuku.manager.ui.theme.liquidGlass
@@ -138,7 +139,6 @@ class MainActivity : ComponentActivity() {
 
     private fun handleShortcutIntent(intent: Intent?) {
         when (intent?.action) {
-            "moe.shizuku.manager.ACTION_ACTIVATE_5555" -> vm.activatePersistentTcpIp5555WithConsole()
             "moe.shizuku.manager.ACTION_WIRELESS_PAIR" -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     runCatching { startForegroundService(AdbPairingService.startIntent(this)) }
@@ -203,11 +203,20 @@ private fun BeetleHubApp(vm: MainViewModel) {
                     modifier = mod.clipToBounds(),
                     label = "tabTransition"
                 ) { currentTab ->
-                    when (currentTab) {
+                    if ((currentTab == 1 || currentTab == 3) && state.activeBackendId == "local" && !state.shizukuRunning) {
+                        Box(Modifier.fillMaxSize().padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                                Text("选择连接方式", color = CalTokens.Ink, fontWeight = FontWeight.Bold, fontSize = 21.sp)
+                                Text("本机工具需要 Shizuku 或 ADB，也可直接连接其他设备。", color = CalTokens.Ink2)
+                                CalPillPrimaryButton("启动或连接本机", { tabIndex = 0 })
+                                CalSecondaryButton("连接其他设备", { tabIndex = 2 })
+                            }
+                        }
+                    } else when (currentTab) {
                         0 -> ShizukuHomeTab(state, vm, isWide = isWide, bottomPadding = bottomPad, modifier = Modifier.fillMaxSize())
-                        1 -> AppManagerTab(state, vm, isWide = maxWidth >= 760.dp, bottomPadding = bottomPad, modifier = Modifier.fillMaxSize())
+                        1 -> androidx.compose.runtime.key(state.target) { AppManagerTab(state, vm, isWide = maxWidth >= 760.dp, bottomPadding = bottomPad, modifier = Modifier.fillMaxSize()) }
                         2 -> DevicesTab(state, vm, isWide = isWide, bottomPadding = bottomPad, modifier = Modifier.fillMaxSize())
-                        3 -> TerminalTab(state, vm, isWide = maxWidth >= 760.dp, bottomPadding = bottomPad, modifier = Modifier.fillMaxSize())
+                        3 -> androidx.compose.runtime.key(state.target) { TerminalTab(state, vm, isWide = maxWidth >= 760.dp, bottomPadding = bottomPad, modifier = Modifier.fillMaxSize()) }
                     }
                 }
             }

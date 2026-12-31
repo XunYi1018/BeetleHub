@@ -90,7 +90,7 @@ fun DevicesTab(
                 CalTableFrame {
                     val localActive = state.activeBackendId == "local"
                     CalTableRow(
-                        title = "本机",
+                        title = "本机 Shizuku",
                         subtitle = if (state.shizukuRunning) "服务已就绪" else "等待启动服务",
                         onClick = { vm.selectLocalDevice() },
                         showBottomDivider = state.savedDevices.isNotEmpty(),
@@ -102,6 +102,11 @@ fun DevicesTab(
                         }
                     )
 
+                    if (state.activeBackendId == "local-adb") {
+                        CalTableRow(title = "本机 ADB", subtitle = "断开后回到 Shizuku", trailing = {
+                            CalSecondaryButton("断开", onClick = vm::selectLocalDevice)
+                        })
+                    }
                     state.savedDevices.forEachIndexed { idx, dev ->
                         val isActive = state.activeBackendId == dev.id
                         CalTableRow(
@@ -155,7 +160,7 @@ fun DevicesTab(
                                     CalSecondaryButton(
                                         text = "连接",
                                         height = 32.dp,
-                                        onClick = { vm.saveAndConnectDevice(svc.serviceName.take(24), svc.host, svc.port) }
+                                        onClick = { if (svc.isLocalDevice) vm.startWireless(port = svc.port, toolsOnly = true) else vm.saveAndConnectDevice(svc.serviceName.take(24), svc.host, svc.port) }
                                     )
                                 }
                             )
@@ -171,7 +176,7 @@ fun DevicesTab(
     if (showAddDialog) {
         var name by remember { mutableStateOf("") }
         var host by remember { mutableStateOf("") }
-        var port by remember { mutableStateOf("5555") }
+        var port by remember { mutableStateOf("") }
         var errorText by remember { mutableStateOf<String?>(null) }
         AlertDialog(
             containerColor = CalTokens.GlassSurfaceStrong,
@@ -185,7 +190,7 @@ fun DevicesTab(
                     OutlinedTextField(
                         value = port,
                         onValueChange = { port = it.filter(Char::isDigit).take(5); errorText = null },
-                        label = { Text("端口（1–65535，默认 5555）") },
+                        label = { Text("连接端口（无线调试首页）") },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         singleLine = true,
                         shape = RoundedCornerShape(CalTokens.RadiusCell),

@@ -6,8 +6,6 @@ import android.content.Intent
 import android.os.Build
 import android.provider.Settings
 import androidx.core.os.bundleOf
-import com.topjohnwu.superuser.Shell
-import moe.shizuku.manager.revive.AutoReviveController
 
 enum class OemFamily {
     XIAOMI,
@@ -42,7 +40,6 @@ data class DebugSetupSnapshot(
  * 1. 自动检测开发者选项、USB 调试、无线调试实时状态（无需特殊权限）。
  * 2. 针对 vivo (OriginOS) / OPPO (ColorOS) / 华为 (HarmonyOS) 规避会白屏/被拦截的 SubSettings 注入，
  *    直接使用公开白名单 ACTION_APPLICATION_DEVELOPMENT_SETTINGS + fragment_args_key 高亮滚动定位。
- * 3. 支持直达「快捷设置开发者图块」固定系统「无线调试」磁贴，以及在具备 WRITE_SECURE_SETTINGS / Root 时一键直切无线调试开关。
  */
 object OemDebugNavigator {
 
@@ -105,7 +102,7 @@ object OemDebugNavigator {
             wirelessDebugPath = "设置 → 系统和更新 → 开发人员选项 → 无线调试",
             oemTips = listOf(
                 "开启「仅充电模式下允许 ADB 调试」可提升稳定性。",
-                "建议激活「持久 5555」，断网状态下本机 ADB 与 Shizuku 仍保持可用。"
+                "首次使用请在无线调试中选择使用配对码配对设备。"
             )
         )
         OemFamily.SAMSUNG -> OemGuide(
@@ -125,7 +122,7 @@ object OemDebugNavigator {
             devTapTarget = "版本号",
             wirelessDebugPath = "设置 → 系统 → 开发者选项 → 无线调试",
             oemTips = listOf(
-                "建议首次配对后开启「持久 5555」，重启前断网依旧可用。"
+                "首次使用请在无线调试中选择使用配对码配对设备。"
             )
         )
     }
@@ -262,46 +259,5 @@ object OemDebugNavigator {
         } else {
             "无法打开开发者选项，请手动前往：${snapshot.oemGuide.wirelessDebugPath}"
         }
-    }
-
-    /**
-     * 一键直接开关本机无线调试（无需进系统设置）：
-     * 1. 优先 WRITE_SECURE_SETTINGS（免 Root）；
-     * 2. 其次 Root；
-     * 3. 都未授权时自动降级为打开对应厂商的无线调试设置页。
-     */
-    fun toggleWirelessDebuggingDirect(context: Context, enable: Boolean): Pair<Boolean, String> {
-        val targetVal = if (enable) 1 else 0
-        if (AutoReviveController.hasWriteSecureSettings(context)) {
-            return runCatching {
-                val cr = context.contentResolver
-                if (enable) {
-                    Settings.Global.putInt(cr, Settings.Global.ADB_ENABLED, 1)
-                }
-                Settings.Global.putInt(cr, "adb_wifi_enabled", targetVal)
-                true to if (enable) "已直接开启无线调试" else "已直接关闭无线调试"
-            }.getOrElse {
-                openWirelessDebugging(context)
-            }
-        }
-        val root = AutoReviveController.probeRootStatus()
-        if (root.isRootGranted) {
-            return runCatching {
-                val cmd = if (enable) {
-                    "settings put global adb_enabled 1 && settings put global adb_wifi_enabled 1"
-                } else {
-                    "settings put global adb_wifi_enabled 0"
-                }
-                val res = Shell.cmd(cmd).exec()
-                if (res.isSuccess) {
-                    true to if (enable) "已通过 Root 开启无线调试" else "已通过 Root 关闭无线调试"
-                } else {
-                    openWirelessDebugging(context)
-                }
-            }.getOrElse {
-                openWirelessDebugging(context)
-            }
-        }
-        return openWirelessDebugging(context)
     }
 }

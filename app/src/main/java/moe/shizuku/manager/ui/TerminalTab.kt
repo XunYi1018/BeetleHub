@@ -82,7 +82,7 @@ fun TerminalTab(
     val consolePane: @Composable (Modifier) -> Unit = { mod ->
         fun runInput() {
             if (input.isNotBlank()) {
-                vm.sendTerminalCommand(input)
+                vm.sendTerminalCommand(input, state.target)
                 input = ""
                 historyIdx = -1
             }
@@ -231,7 +231,7 @@ fun TerminalTab(
                                             height = 30.dp,
                                             onClick = {
                                                 mode = 0
-                                                vm.sendTerminalCommand(script.command)
+                                                vm.sendTerminalCommand(script.command, state.target)
                                             }
                                         )
                                     }

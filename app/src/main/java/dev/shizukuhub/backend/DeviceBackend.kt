@@ -6,6 +6,7 @@ import java.io.Closeable
 import java.io.File
 
 enum class BackendKind(val label: String) {
+    LOCAL_ADB("本机 ADB"),
     LOCAL_SHIZUKU("本机 Shizuku"),
     REMOTE_WIFI("远端 Wi-Fi ADB"),
     REMOTE_USB("远端 USB OTG")

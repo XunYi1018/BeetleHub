@@ -11,8 +11,8 @@ plugins {
 }
 
 // Keep upstream Groovy modules happy (upstream/shell/build.gradle reads rootProject.ext.versionCode/Name)
-extra["versionCode"] = 111
-extra["versionName"] = "13.6.0-beetlehub.1.1.1"
+extra["versionCode"] = 200
+extra["versionName"] = "13.6.0-beetlehub.2.0.0"
 
 subprojects {
     plugins.withId("com.android.base") {

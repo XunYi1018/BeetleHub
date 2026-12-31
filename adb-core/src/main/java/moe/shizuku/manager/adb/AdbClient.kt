@@ -160,12 +160,6 @@ class AdbClient(
 
     fun shellCommand(command: String, listener: ((ByteArray) -> Unit)? = null): String =
         openService("shell:$command", listener)
-
-    /**
-     * 通过原生 adbd `tcpip:<port>` 服务切换为持久 TCP/IP 模式（免 Root、免电脑，重启前断网仍可用）。
-     */
-    fun enableTcpIp(port: Int = 5555): String = openService("tcpip:$port")
-
     private fun write(command: Int, arg0: Int, arg1: Int, data: ByteArray? = null) =
         write(AdbMessage(command, arg0, arg1, data))
 

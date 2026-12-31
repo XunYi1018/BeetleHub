@@ -27,7 +27,7 @@ android {
         prefab = true
     }
 
-    val keystorePropsFile = rootProject.file("keystore.properties")
+    val keystorePropsFile = rootProject.file(providers.environmentVariable("BEETLE_SIGNING_FILE").orElse("keystore.properties").get())
     val hasReleaseKeystore = keystorePropsFile.isFile
     val allowUnsignedRelease = providers.gradleProperty("beetlehub.allowUnsignedRelease")
         .map { it.equals("true", ignoreCase = true) }
@@ -51,7 +51,7 @@ android {
         if (hasReleaseKeystore) {
             create("release") {
                 val rawPath = requireKeystoreProp("storeFile")
-                val resolvedStore = File(rawPath).let { if (it.isAbsolute) it else rootProject.file(rawPath) }
+                val resolvedStore = File(rawPath).let { if (it.isAbsolute) it else keystorePropsFile.parentFile.resolve(rawPath) }
                 if (!resolvedStore.isFile) {
                     throw GradleException("keystore.properties 指定的 storeFile 不存在: ${resolvedStore.absolutePath}")
                 }

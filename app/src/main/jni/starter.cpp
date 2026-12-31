@@ -114,15 +114,26 @@ v_current = (uintptr_t) v + v_size - sizeof(char *); \
 }
 
 static void start_server(const char *path, const char *main_class, const char *process_name) {
+    // 父进程退出会关闭 ADB 的伪终端。等子进程脱离会话后才能返回。
+    int ready[2];
+    if (pipe2(ready, O_CLOEXEC) != 0) {
+        perrorf("fatal: cannot create startup pipe: %s\n", strerror(errno));
+        exit(EXIT_FATAL_FORK);
+    }
     pid_t pid = fork();
     switch (pid) {
         case -1: {
+            close(ready[0]);
+            close(ready[1]);
             perrorf("fatal: can't fork\n");
             exit(EXIT_FATAL_FORK);
         }
         case 0: {
+            close(ready[0]);
+            if (setsid() == -1) _exit(EXIT_FATAL_FORK);
+            if (TEMP_FAILURE_RETRY(write(ready[1], "1", 1)) != 1) _exit(EXIT_FATAL_FORK);
+            close(ready[1]);
             LOGD("child");
-            setsid();
             chdir("/");
             int fd = open("/dev/null", O_RDWR);
             if (fd != -1) {
@@ -150,6 +161,14 @@ static void start_server(const char *path, const char *main_class, const char *p
             run_server(path, main_class, process_name);
         }
         default: {
+            close(ready[1]);
+            char ok = 0;
+            const auto count = TEMP_FAILURE_RETRY(read(ready[0], &ok, 1));
+            close(ready[0]);
+            if (count != 1 || ok != '1') {
+                perrorf("fatal: server failed to detach from terminal\n");
+                exit(EXIT_FATAL_FORK);
+            }
             printf("info: shizuku_server pid is %d\n", pid);
             printf("info: shizuku_starter exit with 0\n");
             exit(EXIT_SUCCESS);

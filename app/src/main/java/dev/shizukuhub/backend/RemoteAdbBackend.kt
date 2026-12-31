@@ -64,7 +64,7 @@ class RemoteAdbBackend(
     @Volatile
     private var connection: AdbConnection? = null
     private val shellFallback = ShellFallbackPrivilegedOps { cmd -> exec(cmd) }
-    private val remoteAgentOps: RemoteDexPrivilegedOps by lazy {
+    private val agent = lazy {
         RemoteDexPrivilegedOps(
             bridge = object : AgentTransportBridge {
                 override fun isConnected(): Boolean = connection?.isConnected == true
@@ -98,12 +98,17 @@ class RemoteAdbBackend(
     override val isConnected: Boolean
         get() = connection?.isConnected == true
 
+    @Synchronized
     fun connect() {
-        ensureConnected()
+        if (connection != null) return
+        openConnection()
     }
 
+    private fun ensureConnected(): AdbConnection =
+        connection?.takeIf { it.isConnected } ?: error("ADB 已断开，请重新连接设备")
+
     @Synchronized
-    private fun ensureConnected(): AdbConnection {
+    private fun openConnection(): AdbConnection {
         val current = connection
         if (current != null && current.isConnected) return current
         runCatching { current?.close() }
@@ -112,7 +117,7 @@ class RemoteAdbBackend(
         val transport = TcpAdbTransport(host, port)
         val conn = AdbConnection(transport, key, hostForTls = host, portForTls = port)
         try {
-            conn.connect()
+            conn.connect(requireTls = kind == BackendKind.LOCAL_ADB)
         } catch (e: Throwable) {
             runCatching { conn.close() }
             throw e
@@ -121,7 +126,7 @@ class RemoteAdbBackend(
         return conn
     }
 
-    override fun privilegedOps(): PrivilegedOps = remoteAgentOps
+    override fun privilegedOps(): PrivilegedOps = if (kind == BackendKind.LOCAL_ADB) shellFallback else agent.value
 
     override fun exec(command: String): String {
         return runCatching {
@@ -164,7 +169,7 @@ class RemoteAdbBackend(
     }
 
     override fun close() {
-        remoteAgentOps.shutdownAndClean()
+        if (agent.isInitialized()) agent.value.shutdownAndClean()
         val old = synchronized(this) {
             val c = connection
             connection = null
@@ -216,12 +221,13 @@ internal class RemoteDexPrivilegedOps(
         }.getOrNull()
     }
 
-    private fun callAgent(method: String, params: Map<String, com.google.gson.JsonElement> = emptyMap()): AgentResponse? {
+    private fun callAgent(method: String, params: Map<String, com.google.gson.JsonElement>, beforeSend: () -> Unit = {}): AgentResponse? {
         synchronized(lock) {
             val session = ensureAgentLocked() ?: return null
             val id = reqId.getAndIncrement()
             try {
                 val encoded = AgentCodec.encodeRequest(AgentRequest(id, method, params))
+                beforeSend()
                 session.sendCommand(encoded)
                 val deadline = System.currentTimeMillis() + callTimeoutMs
                 while (true) {
@@ -340,87 +346,67 @@ internal class RemoteDexPrivilegedOps(
         }
     }
 
+    // 仅在请求尚未交给传输层时回退。丢失回执无法证明远端没有执行。
+    private fun writeOnce(
+        method: String,
+        params: Map<String, com.google.gson.JsonElement>,
+        fallbackAction: () -> OpResult
+    ): OpResult {
+        var dispatched = false
+        val response = callAgent(method, params) { dispatched = true }
+        if (!dispatched) return fallbackAction()
+        if (response?.ok == true && response.data != null) {
+            runCatching { AgentCodec.decodeData<OpResult>(response) }.getOrNull()?.let { return it }
+        }
+        return OpResult(false, "未收到有效回执，操作结果未知，请先刷新核对")
+    }
+
     override fun setComponentEnabled(packageName: String, componentName: String, enabled: Boolean, userId: Int): OpResult {
-        val resp = callAgent(
+        return writeOnce(
             AgentMethods.SET_COMPONENT_ENABLED,
             AgentCodec.paramsOf("packageName" to packageName, "componentName" to componentName, "enabled" to enabled, "userId" to userId)
-        )
-        return if (resp?.ok == true && resp.data != null) {
-            runCatching { AgentCodec.decodeData<OpResult>(resp) }.getOrElse { fallback.setComponentEnabled(packageName, componentName, enabled, userId) }
-        } else {
-            fallback.setComponentEnabled(packageName, componentName, enabled, userId)
-        }
+        ) { fallback.setComponentEnabled(packageName, componentName, enabled, userId) }
     }
 
     override fun setAppOpMode(packageName: String, uid: Int, opName: String, mode: AppOpMode): OpResult {
-        val resp = callAgent(
+        return writeOnce(
             AgentMethods.SET_APP_OP_MODE,
             AgentCodec.paramsOf("packageName" to packageName, "uid" to uid, "opName" to opName, "mode" to mode.name)
-        )
-        return if (resp?.ok == true && resp.data != null) {
-            runCatching { AgentCodec.decodeData<OpResult>(resp) }.getOrElse { fallback.setAppOpMode(packageName, uid, opName, mode) }
-        } else {
-            fallback.setAppOpMode(packageName, uid, opName, mode)
-        }
+        ) { fallback.setAppOpMode(packageName, uid, opName, mode) }
     }
 
     override fun setAppEnabled(packageName: String, enabled: Boolean, userId: Int): OpResult {
-        val resp = callAgent(
+        return writeOnce(
             AgentMethods.SET_APP_ENABLED,
             AgentCodec.paramsOf("packageName" to packageName, "enabled" to enabled, "userId" to userId)
-        )
-        return if (resp?.ok == true && resp.data != null) {
-            runCatching { AgentCodec.decodeData<OpResult>(resp) }.getOrElse { fallback.setAppEnabled(packageName, enabled, userId) }
-        } else {
-            fallback.setAppEnabled(packageName, enabled, userId)
-        }
+        ) { fallback.setAppEnabled(packageName, enabled, userId) }
     }
 
     override fun uninstall(packageName: String, keepData: Boolean, userId: Int): OpResult {
-        val resp = callAgent(
+        return writeOnce(
             AgentMethods.UNINSTALL,
             AgentCodec.paramsOf("packageName" to packageName, "keepData" to keepData, "userId" to userId)
-        )
-        return if (resp?.ok == true && resp.data != null) {
-            runCatching { AgentCodec.decodeData<OpResult>(resp) }.getOrElse { fallback.uninstall(packageName, keepData, userId) }
-        } else {
-            fallback.uninstall(packageName, keepData, userId)
-        }
+        ) { fallback.uninstall(packageName, keepData, userId) }
     }
 
     override fun forceStop(packageName: String, userId: Int): OpResult {
-        val resp = callAgent(
+        return writeOnce(
             AgentMethods.FORCE_STOP,
             AgentCodec.paramsOf("packageName" to packageName, "userId" to userId)
-        )
-        return if (resp?.ok == true && resp.data != null) {
-            runCatching { AgentCodec.decodeData<OpResult>(resp) }.getOrElse { fallback.forceStop(packageName, userId) }
-        } else {
-            fallback.forceStop(packageName, userId)
-        }
+        ) { fallback.forceStop(packageName, userId) }
     }
 
     override fun clearData(packageName: String, userId: Int): OpResult {
-        val resp = callAgent(
+        return writeOnce(
             AgentMethods.CLEAR_DATA,
             AgentCodec.paramsOf("packageName" to packageName, "userId" to userId)
-        )
-        return if (resp?.ok == true && resp.data != null) {
-            runCatching { AgentCodec.decodeData<OpResult>(resp) }.getOrElse { fallback.clearData(packageName, userId) }
-        } else {
-            fallback.clearData(packageName, userId)
-        }
+        ) { fallback.clearData(packageName, userId) }
     }
 
     override fun installApks(request: ApkInstallRequest): OpResult {
-        val resp = callAgent(
+        return writeOnce(
             AgentMethods.INSTALL_APKS,
             AgentCodec.paramsOf("request" to request)
-        )
-        return if (resp?.ok == true && resp.data != null) {
-            runCatching { AgentCodec.decodeData<OpResult>(resp) }.getOrElse { fallback.installApks(request) }
-        } else {
-            fallback.installApks(request)
-        }
+        ) { fallback.installApks(request) }
     }
 }

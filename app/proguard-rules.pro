@@ -23,7 +23,6 @@
 # 虫枢核心数据模型（Gson 序列化）与后台/授权组件
 -keep class moe.shizuku.manager.SavedDevice { *; }
 -keep class moe.shizuku.manager.QuickScript { *; }
--keep class moe.shizuku.manager.LaunchMethod { *; }
 -keep class moe.shizuku.manager.ThemeMode { *; }
 -keep class dev.shizukuhub.privileged.** { *; }
 -keep class dev.shizukuhub.backend.** { *; }

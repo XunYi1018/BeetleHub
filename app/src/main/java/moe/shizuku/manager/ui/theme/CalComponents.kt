@@ -1,10 +1,7 @@
 package moe.shizuku.manager.ui.theme
 
-import android.animation.ValueAnimator
-import android.os.PowerManager
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
@@ -66,7 +63,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -85,31 +81,8 @@ fun CalLiquidBackdrop(modifier: Modifier = Modifier) {
     val orbA = CalTokens.AmbientOrbA
     val orbB = CalTokens.AmbientOrbB
     val orbC = CalTokens.AmbientOrbC
-    val context = LocalContext.current
-    val animateBackdrop = remember(context) {
-        val powerSave = runCatching {
-            context.getSystemService(PowerManager::class.java)?.isPowerSaveMode == true
-        }.getOrDefault(false)
-        val animatorsEnabled = runCatching { ValueAnimator.areAnimatorsEnabled() }.getOrDefault(true)
-        !powerSave && animatorsEnabled
-    }
-
-    val phase = if (animateBackdrop) {
-        val transition = rememberInfiniteTransition(label = "liquidBackdrop")
-        val animPhase by transition.animateFloat(
-            initialValue = 0f,
-            targetValue = (Math.PI * 2.0).toFloat(),
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 18000, easing = LinearEasing),
-                repeatMode = RepeatMode.Restart
-            ),
-            label = "liquidPhase"
-        )
-        animPhase
-    } else {
-        0f
-    }
-
+    // 背景静止，避免工具空闲时重绘整屏。
+    val phase = 0f
     Canvas(
         modifier = modifier
             .fillMaxSize()

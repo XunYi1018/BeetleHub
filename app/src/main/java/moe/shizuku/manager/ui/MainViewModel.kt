@@ -14,6 +14,8 @@ import dev.shizukuhub.backend.DeviceBackend
 import dev.shizukuhub.backend.DeviceManager
 import dev.shizukuhub.backend.ShellSessionHandle
 import dev.shizukuhub.privileged.ApkInstallRequest
+import dev.shizukuhub.privileged.ComponentEntry
+import dev.shizukuhub.privileged.ComponentKind
 import dev.shizukuhub.privileged.AppDetail
 import dev.shizukuhub.privileged.AppOpMode
 import dev.shizukuhub.privileged.AppSummary
@@ -45,7 +47,9 @@ import moe.shizuku.manager.adb.PreferenceAdbKeyStore
 import moe.shizuku.manager.authorization.AuthorizationManager
 import moe.shizuku.manager.oem.DebugSetupSnapshot
 import moe.shizuku.manager.oem.OemDebugNavigator
-import moe.shizuku.manager.revive.AutoReviveController
+import moe.shizuku.manager.starter.LocalActivation
+import kotlinx.coroutines.ensureActive
+import android.content.ComponentName
 import rikka.shizuku.Shizuku
 import java.io.File
 import java.text.Collator
@@ -64,19 +68,13 @@ data class HubUiState(
     val shizukuRunning: Boolean = false,
     val shizukuUid: Int = -1,
     val shizukuApiVersion: Int = -1,
-    val shizukuSeLinux: String = "",
-    val tcpIp5555Alive: Boolean = false,
-    val hasWriteSecureSettings: Boolean = false,
+    val paired: Boolean = false,
+    val activation: String? = null,
+    val target: DeviceBackend = DeviceManager.getLocalBackend(),
     val notificationPermissionGranted: Boolean = true,
     val installedAppsPermissionGranted: Boolean = true,
     val supportsRuntimeInstalledAppsPerm: Boolean = false,
-    val rootGranted: Boolean = false,
-    val rootVersion: String = "",
-    val rootDetail: String = "正在检测 Root 状态…",
     val debugSnapshot: DebugSetupSnapshot,
-    val autoReviveEnabled: Boolean = true,
-    val autoDisableWifiAdb: Boolean = true,
-    val autoEnableTcpIp5555: Boolean = true,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val discoveredPairingPort: Int? = null,
     val pairingStatus: String? = null,
@@ -106,9 +104,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _state = MutableStateFlow(
         HubUiState(
             debugSnapshot = OemDebugNavigator.readSnapshot(app),
-            autoReviveEnabled = HubPrefs.autoReviveEnabled,
-            autoDisableWifiAdb = HubPrefs.autoDisableWifiAdbAfterStart,
-            autoEnableTcpIp5555 = HubPrefs.autoEnableTcpIp5555,
+            paired = HubPrefs.paired,
             themeMode = HubPrefs.themeMode,
             savedDevices = HubPrefs.getSavedDevices(),
             scripts = HubPrefs.builtInScripts + HubPrefs.getCustomScripts()
@@ -120,16 +116,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var shellSession: ShellSessionHandle? = null
     private var shellCollectJob: Job? = null
     private val terminalMutex = Mutex()
-    private var lastBackendId: String = DeviceManager.activeBackend.value.id
+    @Volatile private var terminalOwner: DeviceBackend? = null
+    private var statusJob: Job? = null
     private var loadAppsJob: Job? = null
     private var appDetailJob: Job? = null
 
     private val binderListener = Shizuku.OnBinderReceivedListener {
         refreshShizukuStatus()
-        viewModelScope.launch(Dispatchers.IO) {
-            AutoReviveController.tryGrantWriteSecureSettingsViaShizuku(getApplication())
-            refreshShizukuStatus()
-        }
     }
 
     private val binderDeadListener = Shizuku.OnBinderDeadListener {
@@ -140,20 +133,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         Shizuku.addBinderReceivedListenerSticky(binderListener)
         Shizuku.addBinderDeadListener(binderDeadListener)
         viewModelScope.launch {
+            LocalActivation.progress.collect { progress ->
+                _state.update { it.copy(activation = progress, paired = HubPrefs.paired) }
+                if (progress == null) refreshShizukuStatus()
+            }
+        }
+        viewModelScope.launch {
             DeviceManager.activeBackend.collect { backend ->
-                val displayName = if (backend.id == "local") "本机 / Shizuku" else backend.name
-                val changed = backend.id != lastBackendId
-                lastBackendId = backend.id
+                if (backend === _state.value.target) return@collect
+                withContext(Dispatchers.IO) { resetTerminalSession() }
+                if (backend !== DeviceManager.activeBackend.value) return@collect
+                loadAppsJob?.cancel()
+                appDetailJob?.cancel()
                 _state.update {
                     it.copy(
-                        activeBackendId = backend.id,
-                        activeBackendName = displayName
+                        target = backend, activeBackendId = backend.id, activeBackendName = backend.name,
+                        apps = emptyList(), selectedAppDetail = null, appDetailLoading = false, appsLoading = false,
+                        commandHistory = emptyList(), terminalConnected = false, terminalLines = emptyList()
                     )
-                }
-                if (changed) {
-                    viewModelScope.launch(Dispatchers.IO) {
-                        resetTerminalSession(notice = "[已切换至：$displayName，旧终端会话已断开]")
-                    }
                 }
             }
         }
@@ -169,9 +166,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
-        AutoReviveController.registerWifiAutoRevive(app)
         refreshEnvironment()
-        probeRoot()
     }
 
     fun clearBanner() {
@@ -235,19 +230,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun probeRoot() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val status = AutoReviveController.probeRootStatus()
-            _state.update {
-                it.copy(
-                    rootGranted = status.isRootGranted,
-                    rootVersion = status.suVersion,
-                    rootDetail = status.detail
-                )
-            }
-        }
-    }
-
     private fun loadShizukuApps(ctx: Context, shizukuRunning: Boolean): List<ShizukuAppAuth> {
         val pm = ctx.packageManager
         return runCatching {
@@ -266,47 +248,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun refreshShizukuStatus() {
-        refreshNotificationPermission()
-        refreshInstalledAppsPermission()
         val ctx = getApplication<Application>()
         val running = Shizuku.pingBinder()
-        val hasWss = AutoReviveController.hasWriteSecureSettings(ctx)
-        val snapshot = OemDebugNavigator.readSnapshot(ctx)
-
-        viewModelScope.launch(Dispatchers.IO) {
-            val alive5555 = AutoReviveController.isLocalTcpIp5555Listening()
-            val authApps = loadShizukuApps(ctx, running)
-            if (!running) {
-                _state.update {
-                    it.copy(
-                        shizukuRunning = false,
-                        shizukuUid = -1,
-                        shizukuApiVersion = -1,
-                        shizukuSeLinux = "",
-                        tcpIp5555Alive = alive5555,
-                        hasWriteSecureSettings = hasWss,
-                        debugSnapshot = snapshot,
-                        authorizedApps = authApps
-                    )
-                }
-                return@launch
-            }
-            val uid = runCatching { Shizuku.getUid() }.getOrDefault(-1)
-            val apiVer = runCatching { Shizuku.getVersion() }.getOrDefault(-1)
-            val selinux = runCatching { Shizuku.getSELinuxContext().orEmpty() }.getOrDefault("")
-
-            _state.update {
-                it.copy(
-                    shizukuRunning = true,
-                    shizukuUid = uid,
-                    shizukuApiVersion = apiVer,
-                    shizukuSeLinux = selinux,
-                    tcpIp5555Alive = alive5555,
-                    hasWriteSecureSettings = AutoReviveController.hasWriteSecureSettings(ctx),
-                    debugSnapshot = OemDebugNavigator.readSnapshot(ctx),
-                    authorizedApps = authApps
-                )
-            }
+        if (!running && _state.value.shizukuRunning && _state.value.activeBackendId == "local") {
+            loadAppsJob?.cancel()
+            appDetailJob?.cancel()
+            _state.update { it.copy(apps = emptyList(), selectedAppDetail = null, appDetailLoading = false, appsLoading = false) }
+            viewModelScope.launch(Dispatchers.IO) { resetTerminalSession() }
+        }
+        _state.update {
+            it.copy(
+                shizukuRunning = running, paired = HubPrefs.paired,
+                shizukuUid = if (running) runCatching { Shizuku.getUid() }.getOrDefault(-1) else -1,
+                shizukuApiVersion = if (running) runCatching { Shizuku.getVersion() }.getOrDefault(-1) else -1
+            )
+        }
+        statusJob?.cancel()
+        statusJob = viewModelScope.launch(Dispatchers.IO) {
+            val clients = loadShizukuApps(ctx, running)
+            ensureActive()
+            _state.update { it.copy(authorizedApps = clients) }
         }
     }
 
@@ -321,79 +282,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         return ok
     }
 
-    fun openDevQuickSettingsTiles(context: Context) {
-        val msg = OemDebugNavigator.openDevQuickSettingsTiles(context)
-        _state.update { it.copy(statusBanner = msg) }
-    }
-
-    fun toggleWirelessDebuggingDirect(enable: Boolean) {
-        val appCtx = getApplication<Application>()
-        viewModelScope.launch(Dispatchers.IO) {
-            val (_, msg) = OemDebugNavigator.toggleWirelessDebuggingDirect(appCtx, enable)
-            _state.update {
-                it.copy(
-                    statusBanner = msg,
-                    debugSnapshot = OemDebugNavigator.readSnapshot(appCtx)
-                )
-            }
-        }
-    }
-
-    fun disableTcpIp5555() {
-        val appCtx = getApplication<Application>()
-        viewModelScope.launch(Dispatchers.IO) {
-            _state.update { it.copy(busyMessage = "正在关闭网络调试 (tcpip:5555)…") }
-            val (_, msg) = AutoReviveController.disableTcpIp5555(appCtx)
-            _state.update { it.copy(busyMessage = null, statusBanner = msg) }
-            refreshEnvironment()
-        }
-    }
-
     fun toggleAppAuth(auth: ShizukuAppAuth, grant: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
             if (grant) AuthorizationManager.grant(auth.packageName, auth.uid)
             else AuthorizationManager.revoke(auth.packageName, auth.uid)
             refreshShizukuStatus()
-        }
-    }
-
-    fun setAutoRevive(enabled: Boolean) {
-        HubPrefs.autoReviveEnabled = enabled
-        _state.update { it.copy(autoReviveEnabled = enabled) }
-    }
-
-    fun setAutoDisableWifiAdb(enabled: Boolean) {
-        HubPrefs.autoDisableWifiAdbAfterStart = enabled
-        _state.update { it.copy(autoDisableWifiAdb = enabled) }
-    }
-
-    fun setAutoEnableTcpIp5555(enabled: Boolean) {
-        HubPrefs.autoEnableTcpIp5555 = enabled
-        _state.update { it.copy(autoEnableTcpIp5555 = enabled) }
-    }
-
-    fun activatePersistentTcpIp5555WithConsole() {
-        if (_state.value.starterRunning) return
-        _state.update {
-            it.copy(
-                starterTitle = "持久 5555 离线激活",
-                starterDialogVisible = true,
-                starterRunning = true,
-                starterLogs = listOf("== 虫枢 ADB 离线持久激活 (tcpip:5555) ==")
-            )
-        }
-        viewModelScope.launch(Dispatchers.IO) {
-            val (ok, msg) = AutoReviveController.activatePersistentTcpIp5555WithLogs(getApplication()) { line ->
-                _state.update { cur -> cur.copy(starterLogs = (cur.starterLogs + line).takeLast(120)) }
-            }
-            _state.update {
-                it.copy(
-                    starterRunning = false,
-                    statusBanner = msg
-                )
-            }
-            refreshEnvironment()
-            if (ok) loadApps()
         }
     }
 
@@ -408,7 +301,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
         viewModelScope.launch(Dispatchers.IO) {
-            val (ok, msg) = AutoReviveController.startRootWithLogs(getApplication()) { line ->
+            val (ok, msg) = LocalActivation.startRootWithLogs() { line ->
                 _state.update { cur -> cur.copy(starterLogs = (cur.starterLogs + line).takeLast(120)) }
             }
             _state.update {
@@ -417,18 +310,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     statusBanner = msg
                 )
             }
-            probeRoot()
             refreshShizukuStatus()
             if (ok) loadApps()
         }
     }
 
-    fun stopShizukuViaRoot() {
+    fun stopShizuku() {
         viewModelScope.launch(Dispatchers.IO) {
-            val (_, msg) = AutoReviveController.stopShizukuViaRoot()
-            delay(400)
-            _state.update { it.copy(statusBanner = msg) }
+            runCatching { Shizuku.exit() }
+            delay(450)
             refreshShizukuStatus()
+            showBanner(if (Shizuku.pingBinder()) "服务仍在运行，请稍后刷新" else "Shizuku 已停止")
         }
     }
 
@@ -436,40 +328,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _state.update { it.copy(starterDialogVisible = false) }
     }
 
-    fun reviveViaWirelessAdb() {
-        viewModelScope.launch(Dispatchers.IO) {
-            _state.update { it.copy(busyMessage = "正在尝试离线 5555 / 无线调试复活…") }
-            val (_, msg) = AutoReviveController.reviveViaWirelessAdb(getApplication())
-            _state.update { it.copy(busyMessage = null, statusBanner = msg) }
+    fun startWireless(pairPort: Int? = null, code: String = "", port: Int? = null, toolsOnly: Boolean = false) {
+        viewModelScope.launch {
+            val (_, message) = LocalActivation.wireless(getApplication(), pairPort, code, port, toolsOnly)
             refreshShizukuStatus()
-        }
-    }
-
-    fun pairLocalInApp(port: Int, code: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            _state.update { it.copy(busyMessage = "正在与本机端口 $port 配对…") }
-            val (ok, pairMsg) = AutoReviveController.pairLocalDirect(getApplication(), port, code)
-            if (!ok) {
-                _state.update { it.copy(busyMessage = null, statusBanner = "配对失败：$pairMsg") }
-                return@launch
-            }
-            _state.update { it.copy(busyMessage = "配对成功，正在启动 Shizuku 并激活持久 5555…") }
-            delay(400)
-            val (_, startMsg) = AutoReviveController.reviveViaWirelessAdb(getApplication(), timeoutSec = 10L)
-            _state.update { it.copy(busyMessage = null, statusBanner = startMsg) }
-            refreshEnvironment()
-        }
-    }
-
-    fun grantWriteSecureSettingsNow() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val ok = AutoReviveController.tryGrantWriteSecureSettingsViaShizuku(getApplication())
-            _state.update {
-                it.copy(
-                    hasWriteSecureSettings = ok,
-                    statusBanner = if (ok) "已成功授予 WRITE_SECURE_SETTINGS" else "授权失败，请先启动 Shizuku"
-                )
-            }
+            showBanner(message)
         }
     }
 
@@ -544,14 +407,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     statusBanner = if (res.isSuccess) "已切换至 ${device.name}" else "连接失败: ${res.exceptionOrNull()?.message}"
                 )
             }
-            if (res.isSuccess) loadApps()
         }
     }
 
     fun selectLocalDevice() {
-        DeviceManager.selectLocal()
-        _state.update { it.copy(statusBanner = "已切回本机 / Shizuku") }
-        loadApps()
+        viewModelScope.launch(Dispatchers.IO) {
+            DeviceManager.selectLocal()
+            showBanner("已切回本机 Shizuku")
+        }
     }
 
     fun connectSavedDevice(device: SavedDevice) {
@@ -564,7 +427,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     statusBanner = if (res.isSuccess) "已连接 ${device.name}" else "连接失败: ${res.exceptionOrNull()?.message}"
                 )
             }
-            if (res.isSuccess) loadApps()
         }
     }
 
@@ -597,6 +459,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             shellCollectJob = null
             val old = shellSession
             shellSession = null
+            terminalOwner = null
             old
         }
         runCatching { oldSession?.close() }
@@ -610,15 +473,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private suspend fun ensureTerminalConnectedLocked(): ShellSessionHandle? {
+    private suspend fun ensureTerminalConnectedLocked(backend: DeviceBackend): ShellSessionHandle? {
         return terminalMutex.withLock {
+            if (backend !== DeviceManager.activeBackend.value) return@withLock null
             val current = shellSession
-            if (current != null && current.isAlive) return@withLock current
-            val backend = DeviceManager.activeBackend.value
+            if (current != null && current.isAlive && terminalOwner === backend) return@withLock current
             try {
                 val session = backend.openShell()
+                if (backend !== DeviceManager.activeBackend.value) {
+                    session.close()
+                    return@withLock null
+                }
                 shellCollectJob?.cancel()
                 runCatching { current?.close() }
+                terminalOwner = backend
                 shellSession = session
                 _state.update {
                     it.copy(
@@ -629,6 +497,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 shellCollectJob = viewModelScope.launch(Dispatchers.IO) {
                     try {
                         session.output.collect { chunk ->
+                            if (backend !== _state.value.target) return@collect
                             _state.update { cur ->
                                 cur.copy(terminalLines = appendTerminalLines(cur.terminalLines, chunk))
                             }
@@ -670,12 +539,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun ensureTerminalConnected() {
+        val target = _state.value.target
         viewModelScope.launch(Dispatchers.IO) {
-            ensureTerminalConnectedLocked()
+            ensureTerminalConnectedLocked(target)
         }
     }
 
-    fun sendTerminalCommand(cmd: String) {
+    fun sendTerminalCommand(cmd: String, target: DeviceBackend) {
         val trimmed = cmd.trim()
         if (trimmed.isEmpty()) return
         _state.update { cur ->
@@ -686,8 +556,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
         viewModelScope.launch(Dispatchers.IO) {
-            val session = ensureTerminalConnectedLocked() ?: return@launch
-            session.sendCommand(trimmed)
+            val session = ensureTerminalConnectedLocked(target) ?: return@launch
+            if (target === DeviceManager.activeBackend.value) runCatching { session.sendCommand(trimmed) }.onFailure { showBanner("终端已断开") }
         }
     }
 
@@ -700,16 +570,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val isLocal = DeviceManager.activeBackend.value.id == "local"
-        session.sendCtrlC()
+        if (terminalOwner !== DeviceManager.activeBackend.value) return
+        viewModelScope.launch(Dispatchers.IO) { runCatching { session.sendCtrlC() } }
         if (!isLocal) {
             _state.update { it.copy(terminalLines = (it.terminalLines + "^C").takeLast(MAX_TERMINAL_LINES)) }
         }
     }
 
     fun reconnectTerminal() {
+        val target = _state.value.target
         viewModelScope.launch(Dispatchers.IO) {
             resetTerminalSession()
-            ensureTerminalConnectedLocked()
+            ensureTerminalConnectedLocked(target)
         }
     }
 
@@ -801,11 +673,39 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         )
     }
 
+    private fun enrichLocalDetail(ctx: Context, detail: AppDetail): AppDetail {
+        val summary = enrichLocalAppSummary(ctx, detail.summary)
+        val pm = ctx.packageManager
+        val flags = PackageManager.MATCH_DISABLED_COMPONENTS or PackageManager.GET_ACTIVITIES or
+            PackageManager.GET_RECEIVERS or PackageManager.GET_SERVICES or PackageManager.GET_PROVIDERS
+        val info = runCatching { pm.getPackageInfo(summary.packageName, flags) }.getOrNull()
+            ?: return detail.copy(summary = summary)
+        val components = buildList {
+            fun addAllOf(items: Array<out android.content.pm.ComponentInfo>?, kind: ComponentKind) {
+                items?.forEach { item ->
+                    val key = ComponentName(summary.packageName, item.name)
+                    val enabled = when (runCatching { pm.getComponentEnabledSetting(key) }.getOrNull()) {
+                        PackageManager.COMPONENT_ENABLED_STATE_ENABLED -> true
+                        PackageManager.COMPONENT_ENABLED_STATE_DEFAULT, null -> item.enabled
+                        else -> false
+                    }
+                    add(ComponentEntry(item.name, item.name.substringAfterLast('.'), kind, enabled, item.exported))
+                }
+            }
+            addAllOf(info.activities, ComponentKind.ACTIVITY)
+            addAllOf(info.services, ComponentKind.SERVICE)
+            addAllOf(info.receivers, ComponentKind.RECEIVER)
+            addAllOf(info.providers, ComponentKind.PROVIDER)
+        }
+        return detail.copy(summary = summary, components = components,
+            splitSourceDirs = info.applicationInfo?.splitSourceDirs?.toList().orEmpty())
+    }
+
     fun loadApps(includeSystem: Boolean = true) {
+        val backend = _state.value.target
         loadAppsJob?.cancel()
         loadAppsJob = viewModelScope.launch(Dispatchers.IO) {
             _state.update { it.copy(appsLoading = true) }
-            val backend = DeviceManager.activeBackend.value
             val targetBackendId = backend.id
             try {
                 val rawList = backend.privilegedOps()
@@ -816,13 +716,15 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 } else {
                     rawList
                 }
-                if (DeviceManager.activeBackend.value.id == targetBackendId) {
+                ensureActive()
+                if (DeviceManager.activeBackend.value === backend) {
                     _state.update { it.copy(apps = finalList, appsLoading = false) }
                 }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Throwable) {
-                if (DeviceManager.activeBackend.value.id == targetBackendId) {
+                ensureActive()
+                if (DeviceManager.activeBackend.value === backend) {
                     _state.update { st ->
                         st.copy(
                             apps = emptyList(),
@@ -836,10 +738,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun openAppDetail(packageName: String) {
+        val backend = _state.value.target
         appDetailJob?.cancel()
         appDetailJob = viewModelScope.launch(Dispatchers.IO) {
             _state.update { it.copy(appDetailLoading = true) }
-            val backend = DeviceManager.activeBackend.value
             val targetBackendId = backend.id
             try {
                 val rawDetail = backend.privilegedOps().getAppDetail(packageName)
@@ -848,17 +750,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     appOps = rawDetail.appOps.distinctBy { it.opName }
                 )
                 val detail = if (deduped != null && targetBackendId == "local") {
-                    deduped.copy(summary = enrichLocalAppSummary(getApplication(), deduped.summary))
+                    enrichLocalDetail(getApplication(), deduped)
                 } else {
                     deduped
                 }
-                if (DeviceManager.activeBackend.value.id == targetBackendId) {
+                ensureActive()
+                if (DeviceManager.activeBackend.value === backend) {
                     _state.update { it.copy(selectedAppDetail = detail, appDetailLoading = false) }
                 }
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: Throwable) {
-                if (DeviceManager.activeBackend.value.id == targetBackendId) {
+                ensureActive()
+                if (DeviceManager.activeBackend.value === backend) {
                     _state.update {
                         it.copy(
                             selectedAppDetail = null,
@@ -872,12 +776,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun dismissAppDetail() {
-        _state.update { it.copy(selectedAppDetail = null) }
+        appDetailJob?.cancel()
+        _state.update { it.copy(selectedAppDetail = null, appDetailLoading = false) }
     }
 
-    fun setAppEnabled(packageName: String, enabled: Boolean) {
+    fun setAppEnabled(backend: DeviceBackend, packageName: String, enabled: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
-            val res = DeviceManager.activeBackend.value.privilegedOps().setAppEnabled(packageName, enabled)
+            if (backend !== DeviceManager.activeBackend.value) return@launch showBanner("设备已切换，请重新确认")
+            val res = backend.privilegedOps().setAppEnabled(packageName, enabled)
             _state.update { it.copy(statusBanner = res.message.ifBlank { if (res.success) "操作成功" else "操作失败" }) }
             loadApps()
             if (_state.value.selectedAppDetail?.summary?.packageName == packageName) {
@@ -886,11 +792,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun batchSetEnabled(packages: Set<String>, enabled: Boolean) {
+    fun batchSetEnabled(backend: DeviceBackend, packages: Set<String>, enabled: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
-            val ops = DeviceManager.activeBackend.value.privilegedOps()
+            if (backend !== DeviceManager.activeBackend.value) return@launch showBanner("设备已切换，请重新确认")
+            val ops = backend.privilegedOps()
             var okCount = 0
             packages.forEach { pkg ->
+                if (backend !== DeviceManager.activeBackend.value) return@launch
                 if (ops.setAppEnabled(pkg, enabled).success) okCount++
             }
             _state.update { it.copy(statusBanner = "批量完成：$okCount/${packages.size} 成功") }
@@ -898,11 +806,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun batchUninstall(packages: Set<String>) {
+    fun batchUninstall(backend: DeviceBackend, packages: Set<String>) {
         viewModelScope.launch(Dispatchers.IO) {
-            val ops = DeviceManager.activeBackend.value.privilegedOps()
+            if (backend !== DeviceManager.activeBackend.value) return@launch showBanner("设备已切换，请重新确认")
+            val ops = backend.privilegedOps()
             var okCount = 0
             packages.forEach { pkg ->
+                if (backend !== DeviceManager.activeBackend.value) return@launch
                 if (ops.uninstall(pkg, keepData = false, userId = 0).success) okCount++
             }
             _state.update { it.copy(statusBanner = "批量卸载：$okCount/${packages.size} 成功") }
@@ -910,30 +820,34 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun uninstallApp(packageName: String, keepData: Boolean = false) {
+    fun uninstallApp(backend: DeviceBackend, packageName: String, keepData: Boolean = false) {
         viewModelScope.launch(Dispatchers.IO) {
-            val res = DeviceManager.activeBackend.value.privilegedOps().uninstall(packageName, keepData, 0)
+            if (backend !== DeviceManager.activeBackend.value) return@launch showBanner("设备已切换，请重新确认")
+            val res = backend.privilegedOps().uninstall(packageName, keepData, 0)
             _state.update { it.copy(statusBanner = res.message.ifBlank { if (res.success) "已卸载" else "卸载失败" }, selectedAppDetail = null) }
             loadApps()
         }
     }
 
-    fun forceStopApp(packageName: String) {
+    fun forceStopApp(backend: DeviceBackend, packageName: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            val res = DeviceManager.activeBackend.value.privilegedOps().forceStop(packageName)
+            if (backend !== DeviceManager.activeBackend.value) return@launch showBanner("设备已切换，请重新确认")
+            val res = backend.privilegedOps().forceStop(packageName)
             _state.update { it.copy(statusBanner = res.message.ifBlank { "已强停" }) }
         }
     }
 
-    fun clearAppData(packageName: String) {
+    fun clearAppData(backend: DeviceBackend, packageName: String) {
         viewModelScope.launch(Dispatchers.IO) {
-            val res = DeviceManager.activeBackend.value.privilegedOps().clearData(packageName)
+            if (backend !== DeviceManager.activeBackend.value) return@launch showBanner("设备已切换，请重新确认")
+            val res = backend.privilegedOps().clearData(packageName)
             _state.update { it.copy(statusBanner = res.message.ifBlank { if (res.success) "已清除数据" else "清除失败" }) }
         }
     }
 
-    fun extractApk(app: AppSummary) {
+    fun extractApk(backend: DeviceBackend, app: AppSummary) {
         viewModelScope.launch(Dispatchers.IO) {
+            if (backend !== DeviceManager.activeBackend.value) return@launch showBanner("设备已切换，请重新确认")
             if (app.sourceDir.isBlank()) {
                 _state.update { it.copy(statusBanner = "提取失败：未获取到 ${app.packageName} 的安装包路径") }
                 return@launch
@@ -942,30 +856,33 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val target = "/sdcard/Download/${safeName}_${app.versionCode}.apk"
             val qSrc = ShellFallbackPrivilegedOps.shellQuote(app.sourceDir)
             val qDst = ShellFallbackPrivilegedOps.shellQuote(target)
-            val out = DeviceManager.activeBackend.value.exec("cp $qSrc $qDst && ls -lh $qDst")
+            val out = backend.exec("cp $qSrc $qDst && ls -lh $qDst")
             _state.update { it.copy(statusBanner = "提取结果: ${out.trim().take(120)}") }
         }
     }
 
-    fun toggleComponent(packageName: String, componentName: String, enabled: Boolean) {
+    fun toggleComponent(backend: DeviceBackend, packageName: String, componentName: String, enabled: Boolean) {
         viewModelScope.launch(Dispatchers.IO) {
-            val res = DeviceManager.activeBackend.value.privilegedOps().setComponentEnabled(packageName, componentName, enabled)
+            if (backend !== DeviceManager.activeBackend.value) return@launch showBanner("设备已切换，请重新确认")
+            val res = backend.privilegedOps().setComponentEnabled(packageName, componentName, enabled)
             _state.update { it.copy(statusBanner = res.message.ifBlank { if (res.success) "组件状态已更新" else "操作失败" }) }
             openAppDetail(packageName)
         }
     }
 
-    fun setAppOpMode(packageName: String, uid: Int, opName: String, mode: AppOpMode) {
+    fun setAppOpMode(backend: DeviceBackend, packageName: String, uid: Int, opName: String, mode: AppOpMode) {
         viewModelScope.launch(Dispatchers.IO) {
-            val res = DeviceManager.activeBackend.value.privilegedOps().setAppOpMode(packageName, uid, opName, mode)
+            if (backend !== DeviceManager.activeBackend.value) return@launch showBanner("设备已切换，请重新确认")
+            val res = backend.privilegedOps().setAppOpMode(packageName, uid, opName, mode)
             _state.update { it.copy(statusBanner = res.message.ifBlank { "已设置 $opName -> ${mode.label}" }) }
             openAppDetail(packageName)
         }
     }
 
-    fun installApkFromUri(uri: Uri, providedDisplayName: String? = null) {
+    fun installApkFromUri(backend: DeviceBackend, uri: Uri, providedDisplayName: String? = null) {
         val appCtx = getApplication<Application>()
         viewModelScope.launch(Dispatchers.IO) {
+            if (backend !== DeviceManager.activeBackend.value) return@launch showBanner("设备已切换，请重新确认")
             val displayName = providedDisplayName ?: runCatching {
                 var resolved = "package.apk"
                 appCtx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
@@ -975,7 +892,6 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 resolved
             }.getOrDefault("package.apk")
             _state.update { it.copy(busyMessage = "正在准备安装包 $displayName…") }
-            val backend: DeviceBackend = DeviceManager.activeBackend.value
             val stagedPaths = mutableListOf<String>()
             val workDir = File(appCtx.cacheDir, "apk_stage_${System.currentTimeMillis()}").apply { mkdirs() }
             try {
@@ -1020,6 +936,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 }
 
                 _state.update { it.copy(busyMessage = "正在安装 ${stagedPaths.size} 个 APK 分包…") }
+                check(backend === DeviceManager.activeBackend.value) { "设备已切换，安装已取消" }
                 val res = backend.privilegedOps().installApks(ApkInstallRequest(stagedPaths))
                 _state.update {
                     it.copy(

@@ -52,17 +52,46 @@ object DeviceManager {
 
     fun getLocalBackend(): LocalShizukuBackend = localBackend
 
-    fun selectLocal() {
-        synchronized(lock) {
-            _activeBackend.value = localBackend
+    fun localAdb(): RemoteAdbBackend? =
+        (_activeBackend.value as? RemoteAdbBackend)?.takeIf { it.kind == BackendKind.LOCAL_ADB && it.isConnected }
+
+    fun openLocalAdb(context: Context, port: Int): RemoteAdbBackend {
+        val backend = RemoteAdbBackend(
+            context.applicationContext, "local-adb", "本机 ADB", "127.0.0.1", port, BackendKind.LOCAL_ADB
+        )
+        try {
+            backend.connect()
+            return backend
+        } catch (t: Throwable) {
+            backend.close()
+            throw t
         }
     }
+
+    fun selectLocalAdb(context: Context, port: Int) {
+        val current = localAdb()
+        if (current?.port == port) return
+        select(openLocalAdb(context, port))
+    }
+
+    private fun select(next: DeviceBackend, onlyLocal: Boolean = false) {
+        val old = synchronized(lock) {
+            val current = _activeBackend.value
+            if (onlyLocal && current.kind != BackendKind.LOCAL_ADB) return
+            _activeBackend.value = next
+            current
+        }
+        if (old !== next && old.kind == BackendKind.LOCAL_ADB) old.close()
+    }
+
+    fun selectLocal() = select(localBackend)
+    fun preferShizuku() = select(localBackend, onlyLocal = true)
 
     fun connectAndSelectRemote(context: Context, device: SavedDevice): Result<RemoteAdbBackend> {
         return runCatching {
             val existing = synchronized(lock) { remoteBackends.get(device.id) }
             if (existing != null && existing.isConnected) {
-                synchronized(lock) { _activeBackend.value = existing }
+                select(existing)
                 return@runCatching existing
             }
             if (existing != null) {
@@ -84,8 +113,8 @@ object DeviceManager {
             }
             synchronized(lock) {
                 remoteBackends.putAndCloseReplaced(device.id, backend)
-                _activeBackend.value = backend
             }
+            select(backend)
             backend
         }
     }
@@ -104,6 +133,7 @@ object DeviceManager {
     }
 
     fun disconnectAll() {
+        preferShizuku()
         val all = synchronized(lock) {
             _activeBackend.value = localBackend
             remoteBackends.drainAll()

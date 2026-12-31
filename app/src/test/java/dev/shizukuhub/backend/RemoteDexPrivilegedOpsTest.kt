@@ -159,4 +159,23 @@ class RemoteDexPrivilegedOpsTest {
         assertTrue(session.sentCommands.any { it.contains(AgentMethods.SHUTDOWN) })
         assertTrue(cleanupCommands.any { it.contains("rm -f /data/local/tmp/shizuku_hub_agent.dex") })
     }
+    @Test(timeout = 4000)
+    fun reviewLostReply() {
+        val attempts = AtomicInteger()
+        val session = FakeSession { _, s -> attempts.incrementAndGet(); s.incoming.close() }
+        val bridge = object : AgentTransportBridge {
+            override fun isConnected() = true
+            override fun openAgentSession(): RemoteAgentSession = session
+            override fun execCleanup(command: String, timeoutMs: Long) = Unit
+        }
+        val fallback = object : PrivilegedOps by RecordingFallback() {
+            override fun clearData(packageName: String, userId: Int): OpResult {
+                attempts.incrementAndGet()
+                return OpResult(true, "simulated")
+            }
+        }
+        val ops = RemoteDexPrivilegedOps(bridge, fallback, callTimeoutMs = 500)
+        ops.clearData("test.fake",0)
+        assertEquals("simulated actions after dropped reply",1,attempts.get())
+    }
 }

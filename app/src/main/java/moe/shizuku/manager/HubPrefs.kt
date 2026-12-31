@@ -22,12 +22,6 @@ data class QuickScript(
     val builtIn: Boolean = false
 )
 
-enum class LaunchMethod {
-    UNKNOWN,
-    ROOT,
-    ADB
-}
-
 enum class ThemeMode(val label: String) {
     SYSTEM("跟随系统"),
     LIGHT("浅色"),
@@ -37,11 +31,6 @@ enum class ThemeMode(val label: String) {
 object HubPrefs {
     private const val PREF_NAME = "shizuku_adb_hub"
     private const val CE_PREF_NAME = "shizuku_adb_hub_ce"
-    private const val KEY_AUTO_REVIVE = "auto_revive"
-    private const val KEY_AUTO_DISABLE_WIFI_ADB = "auto_disable_wifi_adb"
-    private const val KEY_AUTO_ENABLE_TCPIP_5555 = "auto_enable_tcpip_5555"
-    private const val KEY_PERSISTENT_TCPIP_ACTIVATED = "persistent_tcpip_activated"
-    private const val KEY_LAST_LAUNCH = "last_launch_method"
     private const val KEY_THEME_MODE = "theme_mode"
     private const val KEY_SAVED_DEVICES = "saved_devices"
     private const val KEY_CUSTOM_SCRIPTS = "custom_scripts"
@@ -60,7 +49,7 @@ object HubPrefs {
     fun init(context: Context) {
         val app = context.applicationContext ?: context
         appContext = app
-        // DE 存储仅承载 Direct Boot 引导所需开关、主题与 AndroidKeyStore 加密后的 adbkey 密文
+        // DE 存储仅承载 本机配对提示、主题与 AndroidKeyStore 加密后的 adbkey 密文
         val deCtx = app.createDeviceProtectedStorageContext()
         val um = app.getSystemService(UserManager::class.java)
         val unlocked = um?.isUserUnlocked != false
@@ -103,31 +92,10 @@ object HubPrefs {
         return ce
     }
 
-    var autoReviveEnabled: Boolean
-        get() = prefs.getBoolean(KEY_AUTO_REVIVE, true)
-        set(value) = prefs.edit().putBoolean(KEY_AUTO_REVIVE, value).apply()
-
-    var autoDisableWifiAdbAfterStart: Boolean
-        get() = prefs.getBoolean(KEY_AUTO_DISABLE_WIFI_ADB, true)
-        set(value) = prefs.edit().putBoolean(KEY_AUTO_DISABLE_WIFI_ADB, value).apply()
-
-    /**
-     * 注意：adbd 执行 `tcpip:5555` 后实际监听 `0.0.0.0:5555`（局域网可达），并非仅限回环 `127.0.0.1`。
-     * 默认关闭，仅在用户知情并主动开启时启用。
-     */
-    var autoEnableTcpIp5555: Boolean
-        get() = prefs.getBoolean(KEY_AUTO_ENABLE_TCPIP_5555, false)
-        set(value) = prefs.edit().putBoolean(KEY_AUTO_ENABLE_TCPIP_5555, value).apply()
-
-    var persistentTcpIpActivated: Boolean
-        get() = prefs.getBoolean(KEY_PERSISTENT_TCPIP_ACTIVATED, false)
-        set(value) = prefs.edit().putBoolean(KEY_PERSISTENT_TCPIP_ACTIVATED, value).apply()
-
-    var lastLaunchMethod: LaunchMethod
-        get() = runCatching {
-            LaunchMethod.valueOf(prefs.getString(KEY_LAST_LAUNCH, LaunchMethod.UNKNOWN.name)!!)
-        }.getOrDefault(LaunchMethod.UNKNOWN)
-        set(value) = prefs.edit().putString(KEY_LAST_LAUNCH, value.name).apply()
+    // 只作为首页操作提示，能否连接以本次握手为准。
+    var paired: Boolean
+        get() = prefs.getBoolean("local_paired", false)
+        set(value) = prefs.edit().putBoolean("local_paired", value).apply()
 
     var themeMode: ThemeMode
         get() = runCatching {

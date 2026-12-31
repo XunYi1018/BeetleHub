@@ -162,4 +162,11 @@ class PrivilegedCoreTest {
         assertTrue(components.any { it.kind == ComponentKind.RECEIVER && it.name == "com.example.app.BootReceiver" })
         assertTrue(components.any { it.kind == ComponentKind.PROVIDER && it.name == "com.example.app.DataProvider" })
     }
+    @org.junit.Test
+    fun reviewComponentState() {
+        val ops = ShellFallbackPrivilegedOps { cmd ->
+            if (cmd.startsWith("dumpsys")) "Activity Resolver Table:\n test.fake/.MainActivity\nPackages:\n  User 0:\n    disabledComponents:\n      test.fake.MainActivity\n" else ""
+        }
+        org.junit.Assert.assertFalse("disabled shown as enabled",ops.getAppDetail("test.fake",0)!!.components.single().enabled)
+    }
 }

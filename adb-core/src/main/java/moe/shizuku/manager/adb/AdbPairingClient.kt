@@ -115,6 +115,13 @@ private class PairingContext private constructor(private val nativePtr: Long) {
     }
 }
 
+internal fun connectPairingSocket(socket: Socket, host: String, port: Int) {
+    require(port in 1..65535) { "配对端口无效" }
+    socket.tcpNoDelay = true
+    socket.connect(InetSocketAddress(host, port), 8_000)
+    socket.soTimeout = 10_000
+}
+
 @RequiresApi(Build.VERSION_CODES.R)
 class AdbPairingClient(
     private val host: String,
@@ -157,12 +164,9 @@ class AdbPairingClient(
     }
 
     private fun setupTlsConnection() {
-        val sock = Socket().apply {
-            tcpNoDelay = true
-            connect(InetSocketAddress(host, port), 8_000)
-            soTimeout = 10_000
-        }
+        val sock = Socket()
         socket = sock
+        connectPairingSocket(sock, host, port)
 
         val ssl = key.sslContext.socketFactory.createSocket(sock, host, port, true) as SSLSocket
         ssl.soTimeout = 10_000

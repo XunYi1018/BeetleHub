@@ -41,7 +41,7 @@ class ShellFallbackPrivilegedOps(
         )
         val appOpsRaw = exec("appops get --user $userId $quotedPkg")
         val appOps = parseAppOpsOutput(appOpsRaw)
-        val components = parseComponentsFromDump(packageName, dump)
+        val components = parseComponentsFromDump(packageName, dump, userId)
         return AppDetail(summary = summary, components = components, appOps = appOps)
     }
 
@@ -194,7 +194,23 @@ class ShellFallbackPrivilegedOps(
             return result
         }
 
-        internal fun parseComponentsFromDump(packageName: String, dump: String): List<ComponentEntry> {
+        internal fun parseComponentsFromDump(packageName: String, dump: String, userId: Int = 0): List<ComponentEntry> {
+            var targetUser = false
+            var inDisabled = false
+            val disabled = mutableSetOf<String>()
+            for (line in dump.lineSequence()) {
+                val item = line.trim()
+                when {
+                    item.startsWith("User ") -> {
+                        targetUser = item.startsWith("User $userId:")
+                        inDisabled = false
+                    }
+                    targetUser && item == "disabledComponents:" -> inDisabled = true
+                    inDisabled && (item.startsWith("$packageName.") || item.startsWith('.')) ->
+                        disabled += if (item.startsWith('.')) packageName + item else item
+                    else -> inDisabled = false
+                }
+            }
             val entries = linkedMapOf<String, ComponentEntry>()
             var currentKind: ComponentKind? = null
             val compRegex = Regex("([a-zA-Z0-9_.$]+/[a-zA-Z0-9_.$]+)")
@@ -219,8 +235,8 @@ class ShellFallbackPrivilegedOps(
                         name = normalized,
                         shortName = normalized.substringAfterLast('.'),
                         kind = kind,
-                        enabled = true,
-                        exported = true
+                        enabled = normalized !in disabled,
+                        exported = false
                     )
                 )
             }

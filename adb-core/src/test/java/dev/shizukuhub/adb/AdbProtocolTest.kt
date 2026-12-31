@@ -212,4 +212,29 @@ class AdbProtocolTest {
             })
         }
     }
+    @Test(timeout = 4000)
+    fun reviewTimeout() {
+        val stream = AdbStream(AdbConnection(FakeAdbTransport(), allocateDummyAdbKey()), 1, 4096)
+        kotlinx.coroutines.runBlocking { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { Unit } }
+        val release = kotlin.concurrent.thread(isDaemon=true) {
+            Thread.sleep(650)
+            stream.onRemoteClosed()
+        }
+        val start = System.nanoTime()
+        kotlinx.coroutines.runBlocking { kotlinx.coroutines.withTimeoutOrNull(80L) { stream.readChunk() } }
+        val elapsed = (System.nanoTime()-start)/1000000
+        println("deadline=80ms actual=" + elapsed + "ms")
+        release.join()
+        assertTrue("deadline=80ms actual=" + elapsed + "ms", elapsed < 400)
+    }
+
+    @Test
+    fun pairingConnectsToSelectedPort() {
+        java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { server ->
+            java.net.Socket().use { client ->
+                moe.shizuku.manager.adb.connectPairingSocket(client, "127.0.0.1", server.localPort)
+                assertEquals(server.localPort, client.port)
+            }
+        }
+    }
 }

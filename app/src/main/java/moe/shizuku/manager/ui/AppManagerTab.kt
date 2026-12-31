@@ -91,7 +91,7 @@ fun AppManagerTab(
 
     val apkPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
-            vm.installApkFromUri(uri)
+            vm.installApkFromUri(state.target, uri)
         }
     }
 
@@ -185,13 +185,13 @@ fun AppManagerTab(
                             if (selectedPackages.any { it in CORE_SYSTEM_PACKAGES }) {
                                 confirmBatchFreeze = true
                             } else {
-                                vm.batchSetEnabled(selectedPackages, false)
+                                vm.batchSetEnabled(state.target, selectedPackages, false)
                                 selectedPackages = emptySet()
                                 multiSelectMode = false
                             }
                         }
                     )
-                    CalSecondaryButton(text = "解冻", height = 28.dp, onClick = { vm.batchSetEnabled(selectedPackages, true); selectedPackages = emptySet(); multiSelectMode = false })
+                    CalSecondaryButton(text = "解冻", height = 28.dp, onClick = { vm.batchSetEnabled(state.target, selectedPackages, true); selectedPackages = emptySet(); multiSelectMode = false })
                     CalDangerOutlineButton(text = "卸载", height = 28.dp, onClick = { confirmBatchUninstall = true })
                 }
             }
@@ -293,7 +293,7 @@ fun AppManagerTab(
                         Spacer(Modifier.height(6.dp))
                         Text("可快速冻结、卸载、导出安装包或管理组件与权限", fontSize = 13.5.sp, color = CalTokens.Ink3)
                     }
-                    else -> AppDetailContent(detail = detail, vm = vm, modifier = Modifier.fillMaxSize())
+                    else -> AppDetailContent(detail = detail, vm = vm, target = state.target, modifier = Modifier.fillMaxSize())
                 }
             }
         }
@@ -313,6 +313,7 @@ fun AppManagerTab(
                 } else {
                     AppDetailContent(
                         detail = detail,
+                        target = state.target,
                         vm = vm,
                         modifier = Modifier.fillMaxWidth().height(540.dp).padding(horizontal = CalTokens.Gutter)
                     )
@@ -346,7 +347,7 @@ fun AppManagerTab(
                             color = CalTokens.Danger
                         )
                     }
-                    Text("将直接卸载且不保留数据：\n$preview", fontSize = 12.5.sp, color = CalTokens.Ink2)
+                    Text("目标：${state.activeBackendName}\n将直接卸载且不保留数据：\n$preview", fontSize = 12.5.sp, color = CalTokens.Ink2)
                 }
             },
             confirmButton = {
@@ -354,7 +355,7 @@ fun AppManagerTab(
                     text = "确认卸载",
                     height = 38.dp,
                     onClick = {
-                        vm.batchUninstall(selectedPackages)
+                        vm.batchUninstall(state.target, selectedPackages)
                         selectedPackages = emptySet()
                         multiSelectMode = false
                         confirmBatchUninstall = false
@@ -386,7 +387,7 @@ fun AppManagerTab(
                     text = "仍要冻结",
                     height = 38.dp,
                     onClick = {
-                        vm.batchSetEnabled(selectedPackages, false)
+                        vm.batchSetEnabled(state.target, selectedPackages, false)
                         selectedPackages = emptySet()
                         multiSelectMode = false
                         confirmBatchFreeze = false
@@ -404,10 +405,11 @@ fun AppManagerTab(
 private fun AppDetailContent(
     detail: AppDetail,
     vm: MainViewModel,
+    target: dev.shizukuhub.backend.DeviceBackend,
     modifier: Modifier = Modifier
 ) {
     var tab by remember { mutableIntStateOf(0) }
-    var pendingAction by remember { mutableStateOf<String?>(null) } // "uninstall" | "clear" | "freeze_core"
+    var pendingAction by remember(detail.summary.packageName, target) { mutableStateOf<String?>(null) } // "uninstall" | "clear" | "freeze_core"
     val app = detail.summary
     val isCorePkg = app.packageName in CORE_SYSTEM_PACKAGES
     val uniqueComponents = remember(detail.components) {
@@ -455,7 +457,7 @@ private fun AppDetailContent(
                                 height = 32.dp,
                                 onClick = {
                                     if (app.isEnabled && isCorePkg) pendingAction = "freeze_core"
-                                    else vm.setAppEnabled(app.packageName, !app.isEnabled)
+                                    else vm.setAppEnabled(target, app.packageName, !app.isEnabled)
                                 }
                             )
                         }
@@ -465,7 +467,7 @@ private fun AppDetailContent(
                         subtitle = "立即结束后台进程",
                         showBottomDivider = true,
                         trailing = {
-                            CalSecondaryButton(text = "强停", height = 32.dp, onClick = { vm.forceStopApp(app.packageName) })
+                            CalSecondaryButton(text = "强停", height = 32.dp, onClick = { vm.forceStopApp(target, app.packageName) })
                         }
                     )
                     CalTableRow(
@@ -481,7 +483,7 @@ private fun AppDetailContent(
                         subtitle = "导出安装包到下载目录",
                         showBottomDivider = true,
                         trailing = {
-                            CalSecondaryButton(text = "提取 APK", height = 32.dp, onClick = { vm.extractApk(app) })
+                            CalSecondaryButton(text = "提取 APK", height = 32.dp, onClick = { vm.extractApk(target, app) })
                         }
                     )
                     CalTableRow(
@@ -514,7 +516,7 @@ private fun AppDetailContent(
                             trailing = {
                                 CalSwitch(
                                     checked = comp.enabled,
-                                    onCheckedChange = { vm.toggleComponent(app.packageName, comp.name, it) }
+                                    onCheckedChange = { vm.toggleComponent(target, app.packageName, comp.name, it) }
                                 )
                             }
                         )
@@ -540,7 +542,7 @@ private fun AppDetailContent(
                                             .height(28.dp)
                                             .clip(RoundedCornerShape(CalTokens.RadiusCell))
                                             .background(if (selected) CalTokens.Brand else CalTokens.Cell)
-                                            .clickable { vm.setAppOpMode(app.packageName, app.uid, op.opName, mode) }
+                                            .clickable { vm.setAppOpMode(target, app.packageName, app.uid, op.opName, mode) }
                                             .padding(horizontal = 10.dp)
                                     ) {
                                         Text(
@@ -593,16 +595,16 @@ private fun AppDetailContent(
             shape = RoundedCornerShape(CalTokens.RadiusSheet),
             onDismissRequest = { pendingAction = null },
             title = { Text(titleText, fontWeight = FontWeight.Bold, color = if (isCorePkg) CalTokens.Danger else CalTokens.Ink) },
-            text = { Text(bodyText, fontSize = 13.sp, color = CalTokens.Ink2) },
+            text = { Text("目标：${target.name}\n$bodyText", fontSize = 13.sp, color = CalTokens.Ink2) },
             confirmButton = {
                 CalDangerOutlineButton(
                     text = confirmText,
                     height = 38.dp,
                     onClick = {
                         when (action) {
-                            "clear" -> vm.clearAppData(app.packageName)
-                            "freeze_core" -> vm.setAppEnabled(app.packageName, false)
-                            else -> vm.uninstallApp(app.packageName)
+                            "clear" -> vm.clearAppData(target, app.packageName)
+                            "freeze_core" -> vm.setAppEnabled(target, app.packageName, false)
+                            else -> vm.uninstallApp(target, app.packageName)
                         }
                         pendingAction = null
                     }
