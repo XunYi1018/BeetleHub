@@ -13,6 +13,7 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -53,6 +54,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -61,6 +63,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import moe.shizuku.manager.adb.AdbPairingService
+import moe.shizuku.manager.starter.evaluateShizukuPersistence
 import moe.shizuku.manager.ui.theme.CalBadge
 import moe.shizuku.manager.ui.theme.CalDangerOutlineButton
 import moe.shizuku.manager.ui.theme.CalLiveDot
@@ -159,11 +162,12 @@ fun ShizukuHomeTab(
         val wireless = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
         val localAdb = state.activeBackendId == "local-adb"
         val paired = state.paired || localAdb
-        val method = when (state.shizukuUid) {
-            0 -> "Root"
-            2000 -> "ADB"
-            else -> "Binder"
-        }
+        val persistence = evaluateShizukuPersistence(
+            shizukuRunning = running,
+            shizukuUid = state.shizukuUid,
+            usbDebugEnabled = snap.usbDebugEnabled,
+            wirelessDebugEnabled = snap.wirelessDebugEnabled
+        )
         LazyColumn(
             modifier = Modifier.fillMaxSize().padding(horizontal = CalTokens.Gutter),
             contentPadding = PaddingValues(top = 8.dp, bottom = bottomPadding + 28.dp),
@@ -179,17 +183,47 @@ fun ShizukuHomeTab(
                                 modifier = Modifier.weight(1f))
                             if (running) CalBadge("API ${state.shizukuApiVersion}")
                         }
+                        val showUsbWarn = state.activation == null && running && persistence.needsUsbDebugWarning
                         Text(state.activation ?: when {
-                            running -> "$method · UID ${state.shizukuUid}   本机可断网使用。设备重启后需重新启动服务。"
+                            running -> persistence.heroSummary
                             localAdb -> "本机 ADB 已连接，可直接使用应用管理和终端，或继续启动 Shizuku。"
                             !wireless -> "此系统需要通过 Root 或电脑启动 Shizuku。"
                             paired -> "开启无线调试后，点下方按钮启动。通常无需再次配对。"
                             else -> "首次使用请打开无线调试，选择「使用配对码配对设备」，在虫枢通知中输入六位配对码。"
-                        }, fontSize = 14.sp, lineHeight = 21.sp, color = CalTokens.Ink2)
+                        }, fontSize = 14.sp, lineHeight = 21.sp,
+                            fontWeight = if (showUsbWarn) FontWeight.Medium else FontWeight.Normal,
+                            color = if (showUsbWarn) CalTokens.Warning else CalTokens.Ink2)
+                        if (showUsbWarn && persistence.usbDebugActionNote != null) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(CalTokens.RadiusControl))
+                                    .background(CalTokens.WarningSurface)
+                                    .border(1.dp, CalTokens.WarningBorder, RoundedCornerShape(CalTokens.RadiusControl))
+                                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                            ) {
+                                Text(
+                                    text = persistence.usbDebugActionNote,
+                                    fontSize = 12.5.sp,
+                                    lineHeight = 18.sp,
+                                    color = CalTokens.Ink2
+                                )
+                            }
+                        }
                         if (!free) {
                             androidx.compose.material3.LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = CalTokens.Brand)
                         } else if (running) {
-                            CalSecondaryButton("停止服务", { showStop = true }, height = 38.dp)
+                            if (persistence.needsUsbDebugWarning) {
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    CalPillPrimaryButton("去开启 USB 调试", { vm.openOemUsbDebug(context) }, height = 40.dp)
+                                    CalSecondaryButton("停止服务", { showStop = true }, height = 40.dp)
+                                }
+                            } else {
+                                CalSecondaryButton("停止服务", { showStop = true }, height = 38.dp)
+                            }
                         } else if (wireless) {
                             CalPillPrimaryButton(if (paired) "启动 Shizuku" else "无线配对并启动",
                                 { if (paired) vm.startWireless() else triggerWirelessPairing() },
@@ -223,10 +257,26 @@ fun ShizukuHomeTab(
                         CalTableRow("无线调试设置", subtitle = if (snap.wirelessDebugEnabled) "已开启" else guide.wirelessDebugPath,
                             showBottomDivider = true, onClick = { vm.openOemWirelessDebug(context) },
                             trailing = { CalSecondaryButton("打开", { vm.openOemWirelessDebug(context) }) })
+                        CalTableRow("USB 调试",
+                            subtitle = if (snap.usbDebugEnabled) "已开启（关闭无线调试或断网可保持运行）" else "未开启（关闭无线调试或断网将停止服务）",
+                            subtitleColor = if (snap.usbDebugEnabled) CalTokens.Ink3 else CalTokens.Warning,
+                            showBottomDivider = true, onClick = { vm.openOemUsbDebug(context) },
+                            trailing = {
+                                CalSecondaryButton(if (snap.usbDebugEnabled) "查看" else "去开启", { vm.openOemUsbDebug(context) })
+                            })
                         CalTableRow("连接本机 ADB", subtitle = "单独使用 ADB 工具，或手动指定连接端口",
                             onClick = { showConnection = true }, trailing = {
                                 CalSecondaryButton("连接", { showConnection = true }, enabled = free)
                             })
+                    }
+                    if (!running && persistence.preStartUsbDebugHint != null) {
+                        Text(
+                            text = persistence.preStartUsbDebugHint,
+                            color = CalTokens.Warning,
+                            fontSize = 12.5.sp,
+                            lineHeight = 18.sp,
+                            modifier = Modifier.padding(horizontal = 4.dp)
+                        )
                     }
                     if (!running && state.pairingStatus != null && free) {
                         Text(state.pairingStatus, color = CalTokens.Ink2, fontSize = 13.sp)

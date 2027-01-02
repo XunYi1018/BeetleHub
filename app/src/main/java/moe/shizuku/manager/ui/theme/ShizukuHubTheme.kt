@@ -40,6 +40,9 @@ data class CalColors(
     val ink4: Color,
     val onBrand: Color,
     val live: Color,
+    val warning: Color,
+    val warningSurface: Color,
+    val warningBorder: Color,
     val danger: Color,
     val glassSurface: Color,
     val glassSurfaceStrong: Color,
@@ -68,6 +71,9 @@ val LightCalColors = CalColors(
     ink4 = Color(0xFF94A3B8),
     onBrand = Color(0xFFFFFFFF),
     live = Color(0xFF16A34A),
+    warning = Color(0xFFB45309),
+    warningSurface = Color(0x1AD97706),
+    warningBorder = Color(0x52D97706),
     danger = Color(0xFFDC2626),
     glassSurface = Color(0xCCFFFFFF),
     glassSurfaceStrong = Color(0xF2FFFFFF),
@@ -96,6 +102,9 @@ val DarkCalColors = CalColors(
     ink4 = Color(0xFF64748B),
     onBrand = Color(0xFF0B0E14),
     live = Color(0xFF34D399),
+    warning = Color(0xFFFBBF24),
+    warningSurface = Color(0x1FF59E0B),
+    warningBorder = Color(0x59FBBF24),
     danger = Color(0xFFF87171),
     glassSurface = Color(0x96121926),
     glassSurfaceStrong = Color(0xEC0E1420),
@@ -129,6 +138,9 @@ object CalTokens {
     val Ink4: Color @Composable @ReadOnlyComposable get() = LocalCalColors.current.ink4
     val OnBrand: Color @Composable @ReadOnlyComposable get() = LocalCalColors.current.onBrand
     val Live: Color @Composable @ReadOnlyComposable get() = LocalCalColors.current.live
+    val Warning: Color @Composable @ReadOnlyComposable get() = LocalCalColors.current.warning
+    val WarningSurface: Color @Composable @ReadOnlyComposable get() = LocalCalColors.current.warningSurface
+    val WarningBorder: Color @Composable @ReadOnlyComposable get() = LocalCalColors.current.warningBorder
     val Danger: Color @Composable @ReadOnlyComposable get() = LocalCalColors.current.danger
 
     val GlassSurface: Color @Composable @ReadOnlyComposable get() = LocalCalColors.current.glassSurface

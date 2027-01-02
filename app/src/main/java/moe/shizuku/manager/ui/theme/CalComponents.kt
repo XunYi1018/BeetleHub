@@ -451,6 +451,7 @@ fun CalTableRow(
     onClick: (() -> Unit)? = null,
     showBottomDivider: Boolean = false,
     minHeight: Dp = CalTokens.RowSingleHeight,
+    subtitleColor: Color = CalTokens.Ink3,
     leading: (@Composable () -> Unit)? = null,
     trailing: (@Composable RowScope.() -> Unit)? = null
 ) {
@@ -499,7 +500,7 @@ fun CalTableRow(
                         text = subtitle,
                         fontSize = 12.5.sp,
                         lineHeight = 17.sp,
-                        color = CalTokens.Ink3
+                        color = subtitleColor
                     )
                 }
             }

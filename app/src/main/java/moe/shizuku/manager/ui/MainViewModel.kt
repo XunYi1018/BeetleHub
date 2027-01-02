@@ -5,9 +5,13 @@ import android.app.Application
 import android.content.Context
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
+import android.database.ContentObserver
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.provider.OpenableColumns
+import android.provider.Settings
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.shizukuhub.backend.BackendKind
@@ -122,6 +126,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private var statusJob: Job? = null
     private var loadAppsJob: Job? = null
     private var appDetailJob: Job? = null
+    private var debugObserverRegistered = false
+
+    private val debugSettingsObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) {
+            _state.update { it.copy(debugSnapshot = OemDebugNavigator.readSnapshot(getApplication())) }
+        }
+    }
 
     private val binderListener = Shizuku.OnBinderReceivedListener {
         refreshShizukuStatus()
@@ -134,6 +145,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     init {
         Shizuku.addBinderReceivedListenerSticky(binderListener)
         Shizuku.addBinderDeadListener(binderDeadListener)
+        registerDebugSettingsObserver()
         viewModelScope.launch {
             LocalActivation.progress.collect { progress ->
                 _state.update { it.copy(activation = progress, paired = HubPrefs.paired) }
@@ -260,6 +272,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         _state.update {
             it.copy(
+                debugSnapshot = OemDebugNavigator.readSnapshot(ctx),
                 shizukuRunning = running, paired = HubPrefs.paired,
                 shizukuUid = if (running) runCatching { Shizuku.getUid() }.getOrDefault(-1) else -1,
                 shizukuApiVersion = if (running) runCatching { Shizuku.getVersion() }.getOrDefault(-1) else -1
@@ -273,6 +286,20 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun registerDebugSettingsObserver() {
+        val resolver = getApplication<Application>().contentResolver
+        val uris = listOfNotNull(
+            Settings.Global.getUriFor(Settings.Global.DEVELOPMENT_SETTINGS_ENABLED),
+            Settings.Global.getUriFor(Settings.Global.ADB_ENABLED),
+            Settings.Global.getUriFor("adb_wifi_enabled")
+        )
+        if (uris.isEmpty()) return
+        runCatching {
+            uris.forEach { uri -> resolver.registerContentObserver(uri, false, debugSettingsObserver) }
+            debugObserverRegistered = true
+        }
+    }
+
     fun openOemDevUnlock(context: Context) {
         val msg = OemDebugNavigator.openAboutPhoneForDevUnlock(context)
         _state.update { it.copy(statusBanner = msg) }
@@ -280,6 +307,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun openOemWirelessDebug(context: Context): Boolean {
         val (ok, msg) = OemDebugNavigator.openWirelessDebugging(context)
+        _state.update { it.copy(statusBanner = msg) }
+        return ok
+    }
+
+    fun openOemUsbDebug(context: Context): Boolean {
+        val (ok, msg) = OemDebugNavigator.openUsbDebugging(context)
         _state.update { it.copy(statusBanner = msg) }
         return ok
     }
@@ -987,6 +1020,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         shellSession = null
         Shizuku.removeBinderReceivedListener(binderListener)
         Shizuku.removeBinderDeadListener(binderDeadListener)
+        if (debugObserverRegistered) {
+            runCatching { getApplication<Application>().contentResolver.unregisterContentObserver(debugSettingsObserver) }
+            debugObserverRegistered = false
+        }
         CoroutineScope(Dispatchers.IO).launch {
             runCatching { oldSession?.close() }
             runCatching { DeviceManager.disconnectAll() }

@@ -13,6 +13,7 @@ import kotlinx.coroutines.sync.Mutex
 import moe.shizuku.manager.BuildConfig
 import moe.shizuku.manager.HubPrefs
 import moe.shizuku.manager.adb.*
+import moe.shizuku.manager.oem.OemDebugNavigator
 import rikka.shizuku.Shizuku
 import java.net.ConnectException
 
@@ -83,7 +84,16 @@ object LocalActivation {
         }
         if (!toolsOnly && Shizuku.pingBinder()) {
             DeviceManager.preferShizuku()
-            return@exclusive true to "Shizuku 已运行"
+            val snapshot = OemDebugNavigator.readSnapshot(context)
+            val uid = runCatching { Shizuku.getUid() }.getOrDefault(2000).let { if (it >= 0) it else 2000 }
+            val advice = evaluateShizukuPersistence(
+                shizukuRunning = true,
+                shizukuUid = uid,
+                usbDebugEnabled = snapshot.usbDebugEnabled,
+                wirelessDebugEnabled = snapshot.wirelessDebugEnabled
+            )
+            val msg = if (advice.needsUsbDebugWarning) advice.activationSuccessMessage else "Shizuku 已运行"
+            return@exclusive true to msg
         }
         val active = DeviceManager.localAdb()
         val port = connectPort ?: active?.port ?: run {
@@ -119,7 +129,14 @@ object LocalActivation {
             })
             if (!ready) return@exclusive false to "ADB 已连接，Shizuku 尚未就绪。请检查系统调试授权后重试。"
             DeviceManager.preferShizuku()
-            true to "Shizuku 已启动，本机可断网使用"
+            val snapshot = OemDebugNavigator.readSnapshot(context)
+            val uid = runCatching { Shizuku.getUid() }.getOrDefault(2000).let { if (it == 0) 0 else 2000 }
+            true to evaluateShizukuPersistence(
+                shizukuRunning = true,
+                shizukuUid = uid,
+                usbDebugEnabled = snapshot.usbDebugEnabled,
+                wirelessDebugEnabled = snapshot.wirelessDebugEnabled
+            ).activationSuccessMessage
         } finally {
             if (session !== active) session.close()
         }

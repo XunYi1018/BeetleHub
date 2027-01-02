@@ -232,6 +232,51 @@ object OemDebugNavigator {
     }
 
     /**
+     * 通过公开白名单 ACTION_APPLICATION_DEVELOPMENT_SETTINGS + fragment_args_key("enable_adb")
+     * 高亮定位「USB 调试」开关，失败降级至开发者选项首页。
+     */
+    fun openUsbDebugging(context: Context): Pair<Boolean, String> {
+        val snapshot = readSnapshot(context)
+        if (!snapshot.devOptionsEnabled) {
+            val tip = openAboutPhoneForDevUnlock(context)
+            return false to "开发者选项默认隐藏：$tip"
+        }
+
+        val highlightIntent = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).apply {
+            putExtra(":settings:fragment_args_key", "enable_adb")
+            putExtra(
+                ":settings:show_fragment_args",
+                bundleOf(":settings:fragment_args_key" to "enable_adb")
+            )
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val plainDevIntent = Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        val highlightMsg = if (snapshot.usbDebugEnabled) {
+            "已定位「USB 调试」开关"
+        } else {
+            "已定位「USB 调试」，开启后若服务重置，返回虫枢点一次「启动 Shizuku」即可免配对恢复"
+        }
+        val plainMsg = if (snapshot.usbDebugEnabled) {
+            "已打开开发者选项，请查看「USB 调试」开关"
+        } else {
+            "已打开开发者选项，请开启「USB 调试」；若服务重置，返回虫枢点一次「启动 Shizuku」即可免配对恢复"
+        }
+
+        val candidates = listOf(
+            highlightIntent to highlightMsg,
+            plainDevIntent to plainMsg
+        )
+        for ((intent, msg) in candidates) {
+            if (runCatching { context.startActivity(intent) }.isSuccess) {
+                return true to msg
+            }
+        }
+        return false to "无法自动跳转系统设置，请手动前往开发者选项查看「USB 调试」"
+    }
+
+    /**
      * 定位「快捷设置开发者图块」页面，方便用户在控制中心固定系统自带的「无线调试」磁贴
      * （点击一键开关无线调试，长按直达无线调试二级页，vivo/OPPO/小米均适用）。
      */

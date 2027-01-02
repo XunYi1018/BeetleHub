@@ -7,7 +7,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import moe.shizuku.manager.oem.OemDebugNavigator
 import moe.shizuku.manager.starter.LocalActivation
+import moe.shizuku.manager.starter.formatShizukuTileSubtitle
 import android.os.Build
 import rikka.shizuku.Shizuku
 
@@ -40,7 +42,17 @@ class ShizukuTileService : TileService() {
         val tile = qsTile ?: return
         val running = Shizuku.pingBinder()
         tile.state = if (running) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-        if (Build.VERSION.SDK_INT >= 29) tile.subtitle = if (running) "运行中" else message ?: "通过无线调试启动"
+        if (Build.VERSION.SDK_INT >= 29) {
+            val uid = if (running) runCatching { Shizuku.getUid() }.getOrDefault(-1) else -1
+            val snapshot = OemDebugNavigator.readSnapshot(this)
+            tile.subtitle = formatShizukuTileSubtitle(
+                shizukuRunning = running,
+                shizukuUid = uid,
+                usbDebugEnabled = snapshot.usbDebugEnabled,
+                wirelessDebugEnabled = snapshot.wirelessDebugEnabled,
+                idleMessage = message
+            )
+        }
         tile.updateTile()
     }
 
